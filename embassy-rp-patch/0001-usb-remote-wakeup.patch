@@ -1,0 +1,13 @@
+--- a/src/usb.rs
++++ b/src/usb.rs
+@@ -503,7 +503,9 @@
+     async fn disable(&mut self) {}
+ 
+     async fn remote_wakeup(&mut self) -> Result<(), Unsupported> {
+-        Err(Unsupported)
++        // SIE_CTRL.RESUME drives resume signalling on the bus; the bit clears itself.
++        T::regs().sie_ctrl().modify(|w| w.set_resume(true));
++        Ok(())
+     }
+ }
+ 

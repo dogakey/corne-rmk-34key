@@ -1,0 +1,1081 @@
+diff --git a/rmk/Cargo.toml b/rmk/Cargo.toml
+index c7b21236..6333fbd6 100644
+--- a/rmk/Cargo.toml
++++ b/rmk/Cargo.toml
+@@ -109,6 +109,10 @@ features = ["split", "vial", "async_matrix", "_ble"]
+ cortex-m = { version = "0.7" }
+ 
+ [features]
++## Initialize hangul state to Korean (true) instead of English (false)
++hangul_init_korean = []
++## Start with default layer 1 (Windows/Linux) instead of 0 (macOS) when no stored value exists
++default_layer_win = []
+ default = ["defmt", "storage", "vial", "host_lock", "watchdog"]
+ 
+ ## Enable hardware watchdog support
+diff --git a/rmk/src/host/mod.rs b/rmk/src/host/mod.rs
+index 568cbc5a..f3dc52bc 100644
+--- a/rmk/src/host/mod.rs
++++ b/rmk/src/host/mod.rs
+@@ -18,6 +18,30 @@ pub(crate) mod transport;
+ #[cfg(feature = "vial")]
+ pub(crate) mod via;
+ 
++/// Host-writable value from VIA `CustomSetValue` (channel 0, value id 1, first data byte).
++/// Keyboard code polls it; it is RAM-only and resets to 0 on power-up.
++pub static CUSTOM_VALUE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
++
++/// Encoder wheel tuning, host-writable through VIA `CustomSetValue` (channel 0, value ids 2..=5). RAM-only.
++/// Minimum wheel units per detent (slow turn).
++pub static ENC_WHEEL_MIN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(1);
++/// Maximum wheel units per detent (fast turn).
++pub static ENC_WHEEL_MAX: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(1);
++/// Detent interval treated as slow, in units of 4 ms. Detents at least this far apart are sent as a burst.
++pub static ENC_WHEEL_SLOW_MS4: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(30);
++/// Detent interval treated as fast, in units of 2 ms.
++pub static ENC_WHEEL_FAST_MS2: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(12);
++/// Wheel reports sent per slow detent. A host that scales wheel movement by event rate (macOS) turns an
++/// isolated single report into almost nothing, so a detent is sent as a short burst.
++pub static ENC_WHEEL_REPS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(2);
++/// Gap between the reports of one burst, in milliseconds.
++pub static ENC_WHEEL_GAP_MS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(90);
++
++/// Current USB state, for keyboard code that must not depend on catching a state-change event.
++pub fn usb_state() -> rmk_types::connection::UsbState {
++    crate::state::current_usb_state()
++}
++
+ /// The active host-protocol service. Resolves to [`via::VialService`]
+ /// under the `vial` feature and [`rynk::RynkService`] under `rynk` (the
+ /// two are mutually exclusive).
+diff --git a/rmk/src/host/via/mod.rs b/rmk/src/host/via/mod.rs
+index 3eb17d6d..a5a7d9b4 100644
+--- a/rmk/src/host/via/mod.rs
++++ b/rmk/src/host/via/mod.rs
+@@ -126,12 +126,40 @@ impl<'a> VialService<'a> {
+                 warn!("Dynamic keymap reset -- not supported")
+             }
+             ViaCommand::CustomSetValue => {
+-                // backlight/rgblight/rgb matrix/led matrix/audio settings here
+-                warn!("Custom set value -- not supported")
++                if report.output_data[1] == 0 && report.output_data[2] == 1 {
++                    crate::host::CUSTOM_VALUE.store(report.output_data[3], core::sync::atomic::Ordering::Relaxed);
++                } else if report.output_data[1] == 0 && (2..=7).contains(&report.output_data[2]) {
++                    use core::sync::atomic::Ordering::Relaxed;
++                    match report.output_data[2] {
++                        2 => crate::host::ENC_WHEEL_MIN.store(report.output_data[3], Relaxed),
++                        3 => crate::host::ENC_WHEEL_MAX.store(report.output_data[3], Relaxed),
++                        4 => crate::host::ENC_WHEEL_SLOW_MS4.store(report.output_data[3], Relaxed),
++                        5 => crate::host::ENC_WHEEL_FAST_MS2.store(report.output_data[3], Relaxed),
++                        6 => crate::host::ENC_WHEEL_REPS.store(report.output_data[3], Relaxed),
++                        _ => crate::host::ENC_WHEEL_GAP_MS.store(report.output_data[3], Relaxed),
++                    }
++                } else {
++                    // backlight/rgblight/rgb matrix/led matrix/audio settings here
++                    warn!("Custom set value -- not supported")
++                }
+             }
+             ViaCommand::CustomGetValue => {
+-                // backlight/rgblight/rgb matrix/led matrix/audio settings here
+-                warn!("Custom get value -- not supported")
++                if report.output_data[1] == 0 && report.output_data[2] == 1 {
++                    report.input_data[3] = crate::host::CUSTOM_VALUE.load(core::sync::atomic::Ordering::Relaxed);
++                } else if report.output_data[1] == 0 && (2..=7).contains(&report.output_data[2]) {
++                    use core::sync::atomic::Ordering::Relaxed;
++                    report.input_data[3] = match report.output_data[2] {
++                        2 => crate::host::ENC_WHEEL_MIN.load(Relaxed),
++                        3 => crate::host::ENC_WHEEL_MAX.load(Relaxed),
++                        4 => crate::host::ENC_WHEEL_SLOW_MS4.load(Relaxed),
++                        5 => crate::host::ENC_WHEEL_FAST_MS2.load(Relaxed),
++                        6 => crate::host::ENC_WHEEL_REPS.load(Relaxed),
++                        _ => crate::host::ENC_WHEEL_GAP_MS.load(Relaxed),
++                    };
++                } else {
++                    // backlight/rgblight/rgb matrix/led matrix/audio settings here
++                    warn!("Custom get value -- not supported")
++                }
+             }
+             ViaCommand::CustomSave => {
+                 // backlight/rgblight/rgb matrix/led matrix/audio settings here
+diff --git a/rmk/src/input_device/rotary_encoder.rs b/rmk/src/input_device/rotary_encoder.rs
+index c0215d00..efcfe04a 100644
+--- a/rmk/src/input_device/rotary_encoder.rs
++++ b/rmk/src/input_device/rotary_encoder.rs
+@@ -311,8 +311,8 @@ impl<
+ 
+             #[cfg(not(feature = "async_matrix"))]
+             {
+-                // Wait for 20ms to avoid busy loop
+-                embassy_time::Timer::after_millis(20).await;
++                // Sample fast enough to see every quadrature step of a quickly turned knob
++                embassy_time::Timer::after_micros(500).await;
+             }
+         }
+     }
+diff --git a/rmk/src/keyboard.rs b/rmk/src/keyboard.rs
+index 2e4427b4..0d8ace7f 100644
+--- a/rmk/src/keyboard.rs
++++ b/rmk/src/keyboard.rs
+@@ -4,7 +4,7 @@ use embassy_futures::yield_now;
+ #[cfg(feature = "_ble")]
+ use embassy_sync::signal::Signal;
+ use embassy_time::{Duration, Instant, Timer, with_deadline};
+-use heapless::Vec;
++use heapless::{Deque, Vec};
+ use rmk_types::action::{Action, KeyAction, KeyboardAction};
+ use rmk_types::fork::StateBits;
+ use rmk_types::keycode::{ConsumerKey, HidKeyCode, KeyCode, SpecialKey, SystemControlKey};
+@@ -204,6 +204,18 @@ pub struct Keyboard<'a> {
+     #[cfg(feature = "_ble")]
+     user_hold: Option<(Instant, u8)>,
+ 
++    /// Hangul toggle key while held: (another key was pressed after it, such a key was released, was_korean_on_press, pressed_at)
++    hangul_hold: Option<(bool, bool, bool, Instant)>,
++
++    /// Firmware tracked Hangul state: true = Korean, false = English
++    is_korean: bool,
++
++    /// Last Hangul key tap time for double-tap detection
++    last_hangul_tap: Option<Instant>,
++
++    /// Mac-mode (default layer 0) hybrid CapsLock Hangul state machine
++    mac_hg: MacHangulState,
++
+     /// Caps Word state machine
+     caps_word: CapsWordState,
+ 
+@@ -239,18 +251,268 @@ pub struct Keyboard<'a> {
+     passkey_entry_state: crate::ble::passkey::PasskeyEntryState,
+ }
+ 
++/// User key id of the Hangul/English toggle (see `process_hangul`).
++const HANGUL_USER_ID: u8 = 13;
++/// Held at least this long with no other key pressed = cancel the Hangul toggle (no language change).
++const HANGUL_HOLD_CANCEL_MS: u64 = 250;
++
++// Mac-mode (default layer 0) hybrid CapsLock Hangul constants (5th rev spec)
++const HANGUL_MAC_HOLD_MS: u64 = 100;
++const HANGUL_MAC_GAP_MS: u64 = 220;
++const HANGUL_MAC_HOLD_THRESH_MS: u64 = 220;
++const HANGUL_MAC_SWITCH_WAIT_MS: u64 = 100;
++const HANGUL_MAC_LED_CHECK_MS: u64 = 150;
++const HANGUL_MAC_DOUBLE_TAP_MS: u64 = 350;
++const HANGUL_MAC_CAPS_THRESH_MS: u64 = 440;
++const HANGUL_MAC_KEY_QUEUE_CAP: usize = 32;
++const HANGUL_MAC_RAW_POLL_MS: u64 = 50;
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum MacCapsTxPhase {
++    Idle,
++    PulseDown,
++    RawDown,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum HgMacMode {
++    Idle,
++    Pending,
++    B,
++    CWaitDown,
++    CActive,
++}
++
++struct MacHangulState {
++    mac_korean: bool,
++    mac_caps: bool,
++    was_korean: bool,
++    tx_phase: MacCapsTxPhase,
++    tx_timer: Instant,
++    raw_down_time: Instant,
++    last_up_time: Option<Instant>,
++    pulse_q: u8,
++    corr_pulse_q: u8,
++    tx_is_corr: bool,
++    hg_down: bool,
++    hg_mode: HgMacMode,
++    hg_press_time: Instant,
++    hg_b_restore: bool,
++    hg_tap_valid: bool,
++    hg_last_tap: Instant,
++    hg_double_tapped: bool,
++    wait_keys: bool,
++    key_queue: Deque<(KeyboardEvent, Instant), HANGUL_MAC_KEY_QUEUE_CAP>,
++    replaying: bool,
++    current_event_time: Instant,
++    led_check_armed: bool,
++    led_check_time: Instant,
++    led_check_was_toggle: bool,
++    last_transport: Option<rmk_types::connection::ConnectionType>,
++}
++
++impl MacHangulState {
++    fn new(init_korean: bool, now: Instant) -> Self {
++        Self {
++            mac_korean: init_korean,
++            mac_caps: false,
++            was_korean: init_korean,
++            tx_phase: MacCapsTxPhase::Idle,
++            tx_timer: now,
++            raw_down_time: now,
++            last_up_time: None,
++            pulse_q: 0,
++            corr_pulse_q: 0,
++            tx_is_corr: false,
++            hg_down: false,
++            hg_mode: HgMacMode::Idle,
++            hg_press_time: now,
++            hg_b_restore: false,
++            hg_tap_valid: false,
++            hg_last_tap: now,
++            hg_double_tapped: false,
++            wait_keys: false,
++            key_queue: Deque::new(),
++            replaying: false,
++            current_event_time: now,
++            led_check_armed: false,
++            led_check_time: now,
++            led_check_was_toggle: false,
++            last_transport: crate::state::active_transport(),
++        }
++    }
++
++    fn is_active(&self) -> bool {
++        self.tx_phase != MacCapsTxPhase::Idle
++            || self.pulse_q > 0
++            || self.corr_pulse_q > 0
++            || self.hg_down
++            || self.hg_mode != HgMacMode::Idle
++            || self.wait_keys
++            || !self.key_queue.is_empty()
++            || self.led_check_armed
++    }
++
++    fn desired_korean(&self, tracked: bool) -> bool {
++        if self.hg_mode == HgMacMode::B {
++            return false;
++        }
++        if self.hg_mode == HgMacMode::Pending && self.was_korean {
++            return false;
++        }
++        tracked
++    }
++
++    fn planned_state(&self) -> (bool, bool) {
++        let (mut k, mut c) = (self.mac_korean, self.mac_caps);
++        let pending = self.pulse_q as u16
++            + self.corr_pulse_q as u16
++            + if self.tx_phase == MacCapsTxPhase::PulseDown { 1 } else { 0 };
++        for _ in 0..pending {
++            if c {
++                c = false;
++            } else {
++                k = !k;
++            }
++        }
++        (k, c)
++    }
++
++    fn mac_sync_to(&mut self, want_korean: bool, is_corr: bool) -> u8 {
++        let (plan_k, plan_c) = self.planned_state();
++        let mut added: u8 = 0;
++        if plan_c {
++            added += 1;
++        }
++        if plan_k != want_korean {
++            added += 1;
++        }
++        if is_corr {
++            self.corr_pulse_q = self.corr_pulse_q.saturating_add(added);
++        } else {
++            self.pulse_q = self.pulse_q.saturating_add(added);
++        }
++        added
++    }
++
++    fn gap_ready(&self, now: Instant) -> bool {
++        match self.last_up_time {
++            None => true,
++            Some(t) => now.saturating_duration_since(t) >= Duration::from_millis(HANGUL_MAC_GAP_MS),
++        }
++    }
++
++    fn apply_up_to_model(&mut self, held_ms: u64, intentional_c: bool) -> bool {
++        if self.mac_caps {
++            self.mac_caps = false;
++            false
++        } else if intentional_c && held_ms >= HANGUL_MAC_CAPS_THRESH_MS {
++            self.mac_caps = true;
++            self.mac_korean = false;
++            false
++        } else {
++            self.mac_korean = !self.mac_korean;
++            true
++        }
++    }
++
++    fn arm_led_check(&mut self, now: Instant, was_toggle: bool) {
++        if !self.mac_caps {
++            self.led_check_armed = true;
++            self.led_check_time = now;
++            self.led_check_was_toggle = was_toggle;
++        }
++    }
++
++    fn try_cancel_redundant_pulses(&mut self) {
++        if self.pulse_q >= 2
++            && self.corr_pulse_q == 0
++            && self.key_queue.is_empty()
++            && !self.wait_keys
++            && !self.led_check_armed
++            && !self.mac_caps
++        {
++            self.pulse_q %= 2;
++        }
++    }
++
++    fn switch_wait_done(&self, now: Instant) -> bool {
++        if self.tx_phase != MacCapsTxPhase::Idle || self.pulse_q > 0 || self.corr_pulse_q > 0 {
++            return false;
++        }
++        match self.last_up_time {
++            None => true,
++            Some(t) => now.saturating_duration_since(t) >= Duration::from_millis(HANGUL_MAC_SWITCH_WAIT_MS),
++        }
++    }
++
++    fn next_deadline(&self, now: Instant) -> Option<Instant> {
++        let mut earliest: Option<Instant> = None;
++        let mut consider = |t: Instant| {
++            earliest = Some(match earliest {
++                Some(cur) if cur <= t => cur,
++                _ => t,
++            });
++        };
++
++        if !self.wait_keys && !self.key_queue.is_empty() {
++            consider(now);
++        }
++        match self.tx_phase {
++            MacCapsTxPhase::PulseDown => {
++                consider(self.tx_timer + Duration::from_millis(HANGUL_MAC_HOLD_MS));
++            }
++            MacCapsTxPhase::RawDown => {
++                consider(now + Duration::from_millis(HANGUL_MAC_RAW_POLL_MS));
++            }
++            MacCapsTxPhase::Idle => {
++                if self.corr_pulse_q > 0 || self.pulse_q > 0 || self.hg_mode == HgMacMode::CWaitDown {
++                    let t = match self.last_up_time {
++                        Some(u) => u + Duration::from_millis(HANGUL_MAC_GAP_MS),
++                        None => now,
++                    };
++                    consider(t);
++                }
++            }
++        }
++        if self.hg_mode == HgMacMode::Pending {
++            consider(self.hg_press_time + Duration::from_millis(HANGUL_MAC_HOLD_THRESH_MS));
++        }
++        if self.wait_keys && self.tx_phase == MacCapsTxPhase::Idle && self.pulse_q == 0 && self.corr_pulse_q == 0 {
++            let t = match self.last_up_time {
++                Some(u) => u + Duration::from_millis(HANGUL_MAC_SWITCH_WAIT_MS),
++                None => now,
++            };
++            consider(t);
++        }
++        if self.led_check_armed && self.tx_phase == MacCapsTxPhase::Idle {
++            consider(self.led_check_time + Duration::from_millis(HANGUL_MAC_LED_CHECK_MS));
++        }
++        earliest
++    }
++}
++
+ impl<'a> Keyboard<'a> {
+     pub fn new(keymap: &'a KeyMap<'a>) -> Self {
++        let now = Instant::now();
++        #[cfg(feature = "hangul_init_korean")]
++        let init_korean = true;
++        #[cfg(not(feature = "hangul_init_korean"))]
++        let init_korean = false;
+         Keyboard {
+             keymap,
+             keyboard_event_subscriber: KeyboardEvent::subscriber(),
+-            last_press_time: Instant::now(),
++            last_press_time: now,
+             osl_state: OneShotState::default(),
+             osl_deadline: None,
+             osm_state: OneShotState::default(),
+             osm_deadline: None,
+             #[cfg(feature = "_ble")]
+             user_hold: None,
++            hangul_hold: None,
++            is_korean: init_korean,
++            last_hangul_tap: None,
++            mac_hg: MacHangulState::new(init_korean, now),
+             caps_word: CapsWordState::default(),
+             macro_texting: false,
+             macro_caps: false,
+@@ -311,6 +573,7 @@ impl<'a> Keyboard<'a> {
+             self.user_hold.map(|(at, _)| at),
+             buffered,
+             self.mouse.next_deadline(),
++            self.mac_hg.next_deadline(Instant::now()),
+         ]
+         .into_iter()
+         .flatten()
+@@ -329,6 +592,7 @@ impl<'a> Keyboard<'a> {
+         #[cfg(feature = "_ble")]
+         self.fire_user_hold().await;
+         self.fire_mouse_repeat().await;
++        self.mac_hangul_step().await;
+     }
+ 
+     /// Resolve `key` if its timeout has passed: dispatch the combo it waits on, or
+@@ -390,8 +654,44 @@ impl<'a> Keyboard<'a> {
+         // Capture the event time once per event and thread it through.
+         let event_time = Instant::now();
+ 
++        // Mac-mode hybrid Hangul interception: delay keys during B-entry switch wait
++        if self.keymap.get_default_layer() == 0 && !self.mac_hg.replaying {
++            if self.mac_hg.wait_keys || !self.mac_hg.key_queue.is_empty() {
++                if self.mac_hg.key_queue.push_back((event, event_time)).is_ok() {
++                    return;
++                }
++            }
++            let key_action = self.keymap.get_action_with_layer_cache(event);
++            let is_hangul = matches!(key_action, KeyAction::Single(Action::User(HANGUL_USER_ID)));
++            if event.pressed
++                && !is_hangul
++                && self.mac_hg.hg_down
++                && !self.mac_hg.hg_double_tapped
++                && matches!(
++                    self.mac_hg.hg_mode,
++                    HgMacMode::Pending | HgMacMode::CWaitDown | HgMacMode::CActive
++                )
++            {
++                if self.mac_enter_b_mode(event_time).await {
++                    self.mac_hg.wait_keys = true;
++                    if self.mac_hg.key_queue.push_back((event, event_time)).is_ok() {
++                        return;
++                    }
++                    self.mac_hg.wait_keys = false;
++                }
++            }
++            self.mac_hg.current_event_time = event_time;
++            self.dispatch_key_event(event, event_time).await;
++            return;
++        }
++
++        self.dispatch_key_event(event, event_time).await;
++    }
++
++    async fn dispatch_key_event(&mut self, event: KeyboardEvent, event_time: Instant) {
+         // Process key
+         let key_action = &self.keymap.get_action_with_layer_cache(event);
++        self.track_hangul_hold(key_action, event);
+ 
+         if !self.combo_on || self.process_combo(key_action, event, event_time).await {
+             self.process_key_action(key_action, event, event_time).await
+@@ -1260,15 +1560,24 @@ impl<'a> Keyboard<'a> {
+             Action::DefaultLayer(layer_num) => {
+                 // Set the default layer
+                 self.keymap.set_default_layer(layer_num);
++                if self.keymap.get_default_layer() != 0 && self.mac_hg.is_active() {
++                    self.mac_force_release_caps_no_replay(Instant::now()).await;
++                }
++                // Like any other key, this consumes a pending one-shot layer
++                self.update_osl(event);
+             }
+             Action::PersistentDefaultLayer(layer_num) => {
+                 // Set the default layer and persist it so it survives a reboot
+                 self.keymap.set_default_layer(layer_num);
++                if self.keymap.get_default_layer() != 0 && self.mac_hg.is_active() {
++                    self.mac_force_release_caps_no_replay(Instant::now()).await;
++                }
+                 // Persist only if the layer was valid (set_default_layer rejects out-of-range)
+                 #[cfg(feature = "storage")]
+                 if event.pressed && self.keymap.get_default_layer() == layer_num {
+                     crate::storage::store_unchecked(crate::storage::StorageItem::DefaultLayer(layer_num)).await;
+                 }
++                self.update_osl(event);
+             }
+             Action::Modifier(modifiers) => {
+                 if event.pressed {
+@@ -1612,6 +1921,58 @@ impl<'a> Keyboard<'a> {
+ 
+     /// Process mouse key action with acceleration support.
+     async fn process_action_mouse(&mut self, key: HidKeyCode, event: KeyboardEvent) {
++        // Rotary encoders: handle press and release together. The encoder's own release can be late or lost
++        // on a split link, which would leave the key held and make the wheel repeat on its own.
++        if matches!(event.pos, KeyboardEventPos::RotaryEncoder(_)) {
++            if !event.pressed {
++                return;
++            }
++            // Wheel units for one detent, and whether the detent came after a slow-turn interval.
++            fn encoder_wheel_units() -> (i16, bool) {
++                use core::sync::atomic::{AtomicU32, Ordering};
++                static LAST_MS: AtomicU32 = AtomicU32::new(0);
++                let tune = |v: &core::sync::atomic::AtomicU8| v.load(Ordering::Relaxed) as i32;
++                let min_units = tune(&crate::host::ENC_WHEEL_MIN).max(1);
++                let max_units = tune(&crate::host::ENC_WHEEL_MAX).max(min_units);
++                let slow_ms = tune(&crate::host::ENC_WHEEL_SLOW_MS4) * 4;
++                let fast_ms = (tune(&crate::host::ENC_WHEEL_FAST_MS2) * 2).max(1);
++                let slow_ms = slow_ms.max(fast_ms + 1);
++                let now = embassy_time::Instant::now().as_millis() as u32;
++                let last = LAST_MS.load(Ordering::Relaxed);
++                LAST_MS.store(now, Ordering::Relaxed);
++                let slow = now.wrapping_sub(last) >= slow_ms as u32;
++                let dt = (now.wrapping_sub(last).min(slow_ms as u32) as i32).max(fast_ms);
++                // 0 (slow) .. 1000 (fast), linear between the two intervals
++                let r = (slow_ms - dt) * 1000 / (slow_ms - fast_ms);
++                ((min_units + r * (max_units - min_units) / 1000) as i16, slow)
++            }
++            let (units, slow) = encoder_wheel_units();
++            // macOS turns an isolated wheel report into ~1 pixel, so a slow detent is sent as a burst.
++            // Fast turns already get the host acceleration and stay at one report per detent.
++            let reps = if slow { crate::host::ENC_WHEEL_REPS.load(core::sync::atomic::Ordering::Relaxed).max(1) } else { 1 };
++            let gap_ms = crate::host::ENC_WHEEL_GAP_MS.load(core::sync::atomic::Ordering::Relaxed) as u64;
++            for rep in 0..reps {
++                if rep > 0 {
++                    Timer::after_millis(gap_ms).await;
++                }
++                for pressed in [true, false] {
++                    let action = {
++                        let config = self.keymap.mouse_key_config();
++                        self.mouse.process(key, pressed, &config)
++                    };
++                    if pressed {
++                        self.mouse.report.wheel = self.mouse.report.wheel.signum() * units;
++                        self.mouse.report.pan = self.mouse.report.pan.signum() * units;
++                    }
++                    self.keymap.set_mouse_buttons(self.mouse.report.buttons);
++                    if let MouseAction::SendReport = action {
++                        self.send_mouse_report().await;
++                    }
++                }
++            }
++            return;
++        }
++
+         let action = {
+             let config = self.keymap.mouse_key_config();
+             self.mouse.process(key, event.pressed, &config)
+@@ -1642,6 +2003,10 @@ impl<'a> Keyboard<'a> {
+ 
+     async fn process_user(&mut self, id: u8, event: KeyboardEvent) {
+         debug!("Processing user key id: {:?}, event: {:?}", id, event);
++        if id == HANGUL_USER_ID {
++            self.process_hangul(event).await;
++            return;
++        }
+ 
+         #[cfg(feature = "_ble")]
+         {
+@@ -1686,6 +2051,382 @@ impl<'a> Keyboard<'a> {
+         }
+     }
+ 
++    /// A key pressed after the Hangul key and released while it is still held means the
++    /// Hangul key was held for typing, not tapped. A roll (press next key, release Hangul
++    /// first) stays a tap.
++    fn track_hangul_hold(&mut self, key_action: &KeyAction, event: KeyboardEvent) {
++        let Some((pressed_after, used, _was_korean, _pressed_at)) = self.hangul_hold.as_mut() else {
++            return;
++        };
++        if matches!(key_action, KeyAction::Single(Action::User(HANGUL_USER_ID))) {
++            return;
++        }
++        if event.pressed {
++            *pressed_after = true;
++        } else if *pressed_after {
++            *used = true;
++        }
++    }
++
++    async fn send_mac_caps(&mut self, pressed: bool) {
++        let event = KeyboardEvent {
++            pressed,
++            pos: KeyboardEventPos::Macro,
++        };
++        self.process_action_key(HidKeyCode::CapsLock, ModifierCombination::default(), event)
++            .await;
++    }
++
++    async fn mac_force_release_caps_no_replay(&mut self, now: Instant) {
++        if matches!(self.mac_hg.tx_phase, MacCapsTxPhase::PulseDown | MacCapsTxPhase::RawDown) {
++            let is_raw = self.mac_hg.tx_phase == MacCapsTxPhase::RawDown;
++            let start = if is_raw { self.mac_hg.raw_down_time } else { self.mac_hg.tx_timer };
++            let held_ms = now.saturating_duration_since(start).as_millis();
++            self.send_mac_caps(false).await;
++            self.mac_hg.apply_up_to_model(held_ms, is_raw);
++            self.mac_hg.tx_phase = MacCapsTxPhase::Idle;
++            self.mac_hg.last_up_time = Some(now);
++            self.mac_hg.tx_is_corr = false;
++            self.mac_hg.led_check_armed = false;
++        }
++        self.mac_hg.pulse_q = 0;
++        self.mac_hg.corr_pulse_q = 0;
++        self.mac_hg.hg_mode = HgMacMode::Idle;
++        self.mac_hg.hg_down = false;
++        self.mac_hg.hg_b_restore = false;
++        self.mac_hg.hg_double_tapped = false;
++        self.is_korean = self.mac_hg.mac_korean;
++        self.mac_hg.wait_keys = false;
++    }
++
++    async fn mac_tx_step(&mut self, now: Instant) {
++        let cur_transport = crate::state::active_transport();
++        let disconnected = self.mac_hg.last_transport.is_some() && cur_transport != self.mac_hg.last_transport;
++        self.mac_hg.last_transport = cur_transport;
++
++        if (self.keymap.get_default_layer() != 0 || disconnected) && self.mac_hg.is_active() {
++            self.mac_force_release_caps_no_replay(now).await;
++            return;
++        }
++
++        // 1. Lazy cleanup of last_up_time once gap elapsed and idle
++        if let Some(last_up) = self.mac_hg.last_up_time {
++            if self.mac_hg.tx_phase == MacCapsTxPhase::Idle
++                && now.saturating_duration_since(last_up) >= Duration::from_millis(HANGUL_MAC_GAP_MS)
++                && !self.mac_hg.led_check_armed
++                && !self.mac_hg.wait_keys
++            {
++                self.mac_hg.last_up_time = None;
++            }
++        }
++
++        // 2. Host CapsLock LED feedback check at up + 150ms (max 1 retry per glitch)
++        if self.mac_hg.led_check_armed
++            && self.mac_hg.tx_phase == MacCapsTxPhase::Idle
++            && now.saturating_duration_since(self.mac_hg.led_check_time)
++                >= Duration::from_millis(HANGUL_MAC_LED_CHECK_MS)
++        {
++            self.mac_hg.led_check_armed = false;
++            if !self.mac_hg.mac_caps && current_led_indicator().caps_lock() {
++                if self.mac_hg.led_check_was_toggle {
++                    self.mac_hg.mac_korean = !self.mac_hg.mac_korean;
++                }
++                self.mac_hg.mac_caps = true;
++                let desired = self.mac_hg.desired_korean(self.is_korean);
++                self.mac_hg.mac_sync_to(desired, true);
++            }
++        }
++
++        // 3. C-mode hold threshold check (220ms)
++        if self.mac_hg.hg_mode == HgMacMode::Pending
++            && now.saturating_duration_since(self.mac_hg.hg_press_time)
++                >= Duration::from_millis(HANGUL_MAC_HOLD_THRESH_MS)
++        {
++            self.mac_hg.hg_mode = HgMacMode::CWaitDown;
++        }
++
++        // 4. Safe pulse pair cancellation
++        self.mac_hg.try_cancel_redundant_pulses();
++
++        // 5. Transmitter step (enforces >= 220ms gap between previous up and next down)
++        match self.mac_hg.tx_phase {
++            MacCapsTxPhase::PulseDown => {
++                if now.saturating_duration_since(self.mac_hg.tx_timer) >= Duration::from_millis(HANGUL_MAC_HOLD_MS) {
++                    let was_corr = self.mac_hg.tx_is_corr;
++                    self.send_mac_caps(false).await;
++                    let toggled = self.mac_hg.apply_up_to_model(HANGUL_MAC_HOLD_MS, false);
++                    self.mac_hg.tx_phase = MacCapsTxPhase::Idle;
++                    self.mac_hg.last_up_time = Some(now);
++                    self.mac_hg.tx_is_corr = false;
++                    if !was_corr {
++                        self.mac_hg.arm_led_check(now, toggled);
++                    }
++                }
++            }
++            MacCapsTxPhase::Idle => {
++                if self.mac_hg.corr_pulse_q > 0 || self.mac_hg.pulse_q > 0 {
++                    if self.mac_hg.gap_ready(now) {
++                        if self.mac_hg.corr_pulse_q > 0 {
++                            self.mac_hg.corr_pulse_q -= 1;
++                            self.mac_hg.tx_is_corr = true;
++                        } else {
++                            self.mac_hg.pulse_q -= 1;
++                            self.mac_hg.tx_is_corr = false;
++                        }
++                        self.send_mac_caps(true).await;
++                        self.mac_hg.tx_phase = MacCapsTxPhase::PulseDown;
++                        self.mac_hg.tx_timer = now;
++                    }
++                } else if self.mac_hg.hg_mode == HgMacMode::CWaitDown && self.mac_hg.gap_ready(now) {
++                    self.send_mac_caps(true).await;
++                    self.mac_hg.tx_phase = MacCapsTxPhase::RawDown;
++                    self.mac_hg.raw_down_time = now;
++                    self.mac_hg.hg_mode = HgMacMode::CActive;
++                }
++            }
++            MacCapsTxPhase::RawDown => {}
++        }
++    }
++
++    async fn mac_hangul_step(&mut self) {
++        let now = Instant::now();
++        self.mac_tx_step(now).await;
++
++        if self.mac_hg.wait_keys && self.mac_hg.switch_wait_done(now) {
++            self.mac_hg.wait_keys = false;
++        }
++        if !self.mac_hg.wait_keys && !self.mac_hg.key_queue.is_empty() {
++            self.mac_hangul_replay(now).await;
++        }
++    }
++
++    async fn mac_hangul_replay(&mut self, now: Instant) {
++        self.mac_hg.replaying = true;
++        while !self.mac_hg.wait_keys {
++            let Some((ev, ev_time)) = self.mac_hg.key_queue.pop_front() else {
++                break;
++            };
++            if self.keymap.get_default_layer() == 0 {
++                let key_action = self.keymap.get_action_with_layer_cache(ev);
++                let is_hangul = matches!(key_action, KeyAction::Single(Action::User(HANGUL_USER_ID)));
++                if ev.pressed
++                    && !is_hangul
++                    && self.mac_hg.hg_down
++                    && !self.mac_hg.hg_double_tapped
++                    && matches!(
++                        self.mac_hg.hg_mode,
++                        HgMacMode::Pending | HgMacMode::CWaitDown | HgMacMode::CActive
++                    )
++                {
++                    if self.mac_enter_b_mode(now).await {
++                        self.mac_hg.wait_keys = true;
++                        let _ = self.mac_hg.key_queue.push_front((ev, ev_time));
++                        break;
++                    }
++                }
++            }
++            self.mac_hg.current_event_time = ev_time;
++            self.dispatch_key_event(ev, now).await;
++        }
++        self.mac_hg.replaying = false;
++    }
++
++    async fn mac_enter_b_mode(&mut self, now: Instant) -> bool {
++        let mut was_c_active = false;
++        let mut just_switched = false;
++        if self.mac_hg.hg_mode == HgMacMode::CActive && self.mac_hg.tx_phase == MacCapsTxPhase::RawDown {
++            was_c_active = true;
++            let held_ms = now.saturating_duration_since(self.mac_hg.raw_down_time).as_millis();
++            self.send_mac_caps(false).await;
++            let toggled = self.mac_hg.apply_up_to_model(held_ms, true);
++            self.mac_hg.tx_phase = MacCapsTxPhase::Idle;
++            self.mac_hg.last_up_time = Some(now);
++            // v5 rule 5: no LED correction on C raw down/up
++            if toggled {
++                just_switched = true;
++            }
++        }
++
++        self.mac_hg.hg_mode = HgMacMode::B;
++        self.mac_hg.hg_b_restore = self.mac_hg.was_korean;
++
++        if !self.mac_hg.was_korean && !was_c_active {
++            // v5 rule 1: English-start B sends zero signals
++            return false;
++        }
++
++        let added = self.mac_hg.mac_sync_to(false, false);
++        if added > 0 {
++            self.mac_tx_step(now).await;
++            return true;
++        }
++        just_switched || !self.mac_hg.switch_wait_done(now)
++    }
++
++    async fn process_hangul_mac(&mut self, event: KeyboardEvent) {
++        let now = Instant::now();
++        let ev_time = self.mac_hg.current_event_time;
++        if event.pressed {
++            self.mac_hg.hg_down = true;
++            self.mac_hg.hg_double_tapped = false;
++
++            // v5 rule 3: Double-tap within 350ms (physical event time) -> send 1 more pulse to undo 1st tap,
++            // and force both tracked and Mac model to Korean.
++            if self.mac_hg.hg_tap_valid
++                && ev_time.saturating_duration_since(self.mac_hg.hg_last_tap)
++                    <= Duration::from_millis(HANGUL_MAC_DOUBLE_TAP_MS)
++            {
++                self.mac_hg.hg_tap_valid = false;
++                self.mac_hg.hg_double_tapped = true;
++                self.is_korean = true;
++                self.mac_hg.hg_mode = HgMacMode::Idle;
++                self.mac_hg.pulse_q = self.mac_hg.pulse_q.saturating_add(1);
++                let pending = self.mac_hg.pulse_q as u16
++                    + self.mac_hg.corr_pulse_q as u16
++                    + if self.mac_hg.tx_phase == MacCapsTxPhase::PulseDown { 1 } else { 0 };
++                let toggles = pending.saturating_sub(if self.mac_hg.mac_caps { 1 } else { 0 });
++                self.mac_hg.mac_korean = (toggles % 2) == 0;
++                self.mac_tx_step(now).await;
++                return;
++            }
++
++            self.mac_hg.hg_press_time = now;
++            self.mac_hg.hg_tap_valid = false;
++            self.mac_hg.was_korean = self.is_korean;
++            self.mac_hg.hg_mode = HgMacMode::Pending;
++            if self.mac_hg.was_korean {
++                // v5 rule 1: Korean state -> immediately enqueue 1 pulse to English on press
++                self.mac_hg.mac_sync_to(false, false);
++                self.mac_tx_step(now).await;
++            }
++        } else {
++            self.mac_hg.hg_down = false;
++            if self.mac_hg.hg_double_tapped {
++                self.mac_hg.hg_double_tapped = false;
++                return;
++            }
++
++            match self.mac_hg.hg_mode {
++                HgMacMode::B => {
++                    self.mac_hg.hg_mode = HgMacMode::Idle;
++                    self.mac_hg.hg_tap_valid = false;
++                    if self.mac_hg.hg_b_restore {
++                        self.is_korean = true;
++                        self.mac_hg.mac_sync_to(true, false);
++                        self.mac_tx_step(now).await;
++                    } else {
++                        self.is_korean = false;
++                    }
++                    self.mac_hg.hg_b_restore = false;
++                }
++                HgMacMode::CActive => {
++                    // v5 rule 2 & 5: raw down/up, no extra guessing/extension, no LED correction
++                    self.mac_hg.hg_mode = HgMacMode::Idle;
++                    self.mac_hg.hg_tap_valid = false;
++                    if self.mac_hg.tx_phase == MacCapsTxPhase::RawDown {
++                        let held_ms = now.saturating_duration_since(self.mac_hg.raw_down_time).as_millis();
++                        self.send_mac_caps(false).await;
++                        self.mac_hg.apply_up_to_model(held_ms, true);
++                        self.mac_hg.tx_phase = MacCapsTxPhase::Idle;
++                        self.mac_hg.last_up_time = Some(now);
++                        self.is_korean = self.mac_hg.mac_korean;
++                    }
++                }
++                HgMacMode::Pending | HgMacMode::CWaitDown => {
++                    // A-tap: Korean start already pulsed on press (+0), English start pulses now (+1)
++                    self.mac_hg.hg_mode = HgMacMode::Idle;
++                    self.is_korean = !self.mac_hg.was_korean;
++                    self.mac_hg.mac_sync_to(self.is_korean, false);
++                    self.mac_tx_step(now).await;
++                    self.mac_hg.hg_tap_valid = true;
++                    self.mac_hg.hg_last_tap = ev_time;
++                }
++                HgMacMode::Idle => {}
++            }
++        }
++    }
++
++    /// Tap: toggle the input language and keep it. Hold while typing: toggle on press and
++    /// toggle back on release. If already English, hold keeps English without toggling.
++    /// Double-tap within 350ms resets state to Korean.
++    /// A hold of HANGUL_HOLD_CANCEL_MS or more with no other key changes nothing.
++    async fn process_hangul(&mut self, event: KeyboardEvent) {
++        if self.keymap.get_default_layer() == 0 {
++            self.process_hangul_mac(event).await;
++            return;
++        }
++        if event.pressed {
++            let now = Instant::now();
++            let is_double_tap = if let Some(last_time) = self.last_hangul_tap {
++                now.duration_since(last_time) <= Duration::from_millis(350)
++            } else {
++                false
++            };
++
++            if is_double_tap {
++                // Double tap: force reset to Korean
++                self.send_hangul_toggle(event).await;
++                self.is_korean = true;
++                self.last_hangul_tap = None;
++                self.hangul_hold = None;
++                return;
++            }
++
++            let was_korean = self.is_korean;
++            if was_korean {
++                // If Korean, toggle to English on press
++                self.send_hangul_toggle(event).await;
++            }
++            self.hangul_hold = Some((false, false, was_korean, Instant::now()));
++        } else {
++            if let Some((pressed_after, used, was_korean, pressed_at)) = self.hangul_hold.take() {
++                if used {
++                    // Held typing: restore to Korean if it was Korean before press
++                    if was_korean {
++                        self.send_hangul_toggle(event).await;
++                        self.is_korean = true;
++                    } else {
++                        self.is_korean = false;
++                    }
++                    self.last_hangul_tap = None;
++                } else if !pressed_after && Instant::now().duration_since(pressed_at) >= Duration::from_millis(HANGUL_HOLD_CANCEL_MS) {
++                    // Long hold with no other key: cancel. The toggle sent on press (Korean -> English) is undone.
++                    if was_korean {
++                        self.send_hangul_toggle(event).await;
++                    }
++                    self.is_korean = was_korean;
++                    self.last_hangul_tap = None;
++                } else {
++                    // Simple tap without typing: complete toggle
++                    if was_korean {
++                        self.is_korean = false;
++                    } else {
++                        self.send_hangul_toggle(event).await;
++                        self.is_korean = true;
++                    }
++                    self.last_hangul_tap = Some(Instant::now());
++                }
++            }
++        }
++    }
++
++    /// Default layer 0 = macOS: 2SetKorean ignores CapsLock held for 70 ms or less and drops
++    /// a second toggle without a gap, so hold 100 ms and wait 30 ms. Any other default layer
++    /// = Windows/Linux, where Language1 is the Hangul/English toggle.
++    async fn send_hangul_toggle(&mut self, event: KeyboardEvent) {
++        let (key, hold_ms, gap_ms) = if self.keymap.get_default_layer() == 0 {
++            (HidKeyCode::CapsLock, 100, 30)
++        } else {
++            (HidKeyCode::Language1, 10, 10)
++        };
++        let mods = ModifierCombination::default();
++        let pos = event.pos;
++        self.process_action_key(key, mods, KeyboardEvent { pressed: true, pos }).await;
++        Timer::after_millis(hold_ms).await;
++        self.process_action_key(key, mods, KeyboardEvent { pressed: false, pos }).await;
++        Timer::after_millis(gap_ms).await;
++    }
++
+     /// Run the gesture of a User key held for the full 5s; ids without one do nothing.
+     /// Getting here means no key event arrived meanwhile, because any event cancels
+     /// the hold.
+diff --git a/rmk/src/keyboard/mouse.rs b/rmk/src/keyboard/mouse.rs
+index 2334c5df..e241708c 100644
+--- a/rmk/src/keyboard/mouse.rs
++++ b/rmk/src/keyboard/mouse.rs
+@@ -73,16 +73,20 @@ impl TryFrom<HidKeyCode> for MouseCategory {
+ 
+ /// Per-category (movement or wheel) axis state, repeat counter and deadline.
+ ///
+-/// `x` and `y` track the net number of pressed keys per axis:
+-///   - Right/WheelRight increments `x`, Left/WheelLeft decrements `x`
+-///   - Down/WheelDown increments `y`, Up/WheelUp decrements `y`
++/// Each direction records whether its key is currently held, so a duplicated or
++/// lost release only affects that key (a net counter would drift on a repeated
++/// release and leave the opposite direction active):
++///   - Right/WheelRight is +x, Left/WheelLeft is -x
++///   - Down/WheelDown is +y, Up/WheelUp is -y
+ ///
+ /// When opposite directions cancel out (e.g. Left+Right → x=0), the category
+ /// becomes inactive and repeat stops. Direction is extracted via `signum()`.
+ #[derive(Default)]
+ struct DirectionState {
+-    x: i8,
+-    y: i8,
++    up: bool,
++    down: bool,
++    left: bool,
++    right: bool,
+     repeat: u8,
+     deadline: Option<Instant>,
+ }
+@@ -92,13 +96,12 @@ impl DirectionState {
+     fn update(&mut self, direction: Direction, pressed: bool, repeat_delay: u16) {
+         let was_active = self.has_active_direction();
+ 
+-        // Update x/y value according to direction and the pressed state
+-        let delta: i8 = if pressed { 1 } else { -1 };
++        // Record the held state of the key for this direction
+         match direction {
+-            Direction::Right => self.x = self.x.saturating_add(delta),
+-            Direction::Left => self.x = self.x.saturating_sub(delta),
+-            Direction::Down => self.y = self.y.saturating_add(delta),
+-            Direction::Up => self.y = self.y.saturating_sub(delta),
++            Direction::Right => self.right = pressed,
++            Direction::Left => self.left = pressed,
++            Direction::Down => self.down = pressed,
++            Direction::Up => self.up = pressed,
+         }
+ 
+         let now_active = self.has_active_direction();
+@@ -120,14 +123,22 @@ impl DirectionState {
+ 
+     /// Returns `true` if this `DirectionState` is active, i.e. at least one direction has movement.
+     fn has_active_direction(&self) -> bool {
+-        self.x != 0 || self.y != 0
++        self.x() != 0 || self.y() != 0
++    }
++
++    fn x(&self) -> i8 {
++        self.right as i8 - self.left as i8
++    }
++
++    fn y(&self) -> i8 {
++        self.down as i8 - self.up as i8
+     }
+ 
+     /// Compute axis values by applying `unit` magnitude to the active directions.
+     fn axis_values(&self, unit: i16) -> (i16, i16) {
+         (
+-            (self.x.signum() as i16).saturating_mul(unit),
+-            (self.y.signum() as i16).saturating_mul(unit),
++            (self.x().signum() as i16).saturating_mul(unit),
++            (self.y().signum() as i16).saturating_mul(unit),
+         )
+     }
+ 
+diff --git a/rmk/src/keymap.rs b/rmk/src/keymap.rs
+index 8dd2e97e..5cbecce5 100644
+--- a/rmk/src/keymap.rs
++++ b/rmk/src/keymap.rs
+@@ -409,6 +409,10 @@ impl<'a> KeyMap<'a> {
+     ) -> Self {
+         fill_vec(&mut behavior.fork.forks);
+         fill_vec(&mut behavior.morse.morses);
++        #[cfg(feature = "default_layer_win")]
++        {
++            behavior.default_layer = 1;
++        }
+         Self::build(data, behavior, positional_config)
+     }
+ 
+@@ -427,6 +431,10 @@ impl<'a> KeyMap<'a> {
+     ) -> Self {
+         fill_vec(&mut behavior.fork.forks);
+         fill_vec(&mut behavior.morse.morses);
++        #[cfg(feature = "default_layer_win")]
++        {
++            behavior.default_layer = 1;
++        }
+ 
+         // Read from storage BEFORE flattening (storage expects typed arrays).
+         if let Some(storage) = storage {
+@@ -468,6 +476,11 @@ impl<'a> KeyMap<'a> {
+         self.inner.borrow().get_activated_layer()
+     }
+ 
++    /// Default (base) layer index, e.g. for showing which base layer is selected.
++    pub fn default_layer(&self) -> u8 {
++        self.inner.borrow().get_default_layer()
++    }
++
+     pub(crate) fn set_action_at(&self, pos: KeyboardEventPos, layer: usize, action: KeyAction) {
+         self.inner.borrow_mut().set_action_at(pos, layer, action);
+     }
+diff --git a/rmk/src/storage/mod.rs b/rmk/src/storage/mod.rs
+index 8d3db0b6..c73e7dba 100644
+--- a/rmk/src/storage/mod.rs
++++ b/rmk/src/storage/mod.rs
+@@ -481,7 +481,7 @@ impl<F: AsyncNorFlash, const ROW: usize, const COL: usize, const NUM_LAYER: usiz
+             }
+         };
+         put(StorageItem::BehaviorConfig(behavior.into())).await;
+-        put(StorageItem::DefaultLayer(0)).await;
++        put(StorageItem::DefaultLayer(behavior.default_layer)).await;
+         put(StorageItem::LayoutOption(0)).await;
+         put(StorageItem::MacroData(behavior.keyboard_macros.macro_sequences)).await;
+ 

@@ -1,0 +1,196 @@
+# Corne v4 (foostan crkbd rev4.1, RP2040, direct-pin 4x7 matrix per half)
+# Pinout reference / 핀맵 출처: vial-qmk keyboards/crkbd/rev4_1/info.json + rev4_1/standard/keyboard.json (PID 0x0004)
+# Left half is USB central, right half is peripheral. / 왼쪽 절반이 USB에 연결되는 central, 오른쪽이 peripheral.
+# No rotary encoders on this board. WS2812 (GP10) is driven directly by src/rgb_status.rs.
+# 인코더 없음. WS2812(GP10)는 keyboard.toml로 설정할 수 없어 src/rgb_status.rs에서 직접 구동.
+# Bootmagic (hold while plugging USB -> UF2 bootloader): left [0,6] (inner upper extra key), right [0,6] (keymap (4,6)).
+# bootmagic(누른 채 USB 연결 -> UF2 부트로더): 왼쪽 [0,6](안쪽 추가 키 위쪽), 오른쪽 [0,6](키맵 (4,6)).
+# Changing bootmagic does not affect SCHEMA_HASH, so stored keymaps remain intact.
+# bootmagic은 SCHEMA_HASH에 들어가지 않아 바꿔도 저장된 키맵이 유지된다.
+
+[keyboard]
+name = "Corne v4 (RMK)"
+product_name = "Corne v4"
+vendor_id = 0x4653
+product_id = 0x0004
+manufacturer = "DIY"
+chip = "rp2040"
+
+[layout]
+rows = 8
+cols = 7
+map = """
+(0,0,L) (0,1,L) (0,2,L) (0,3,L) (0,4,L) (0,5,L)   [2]   (4,5,R) (4,4,R) (4,3,R) (4,2,R) (4,1,R) (4,0,R)
+(1,0,L) (1,1,L) (1,2,L) (1,3,L) (1,4,L) (1,5,L)   [2]   (5,5,R) (5,4,R) (5,3,R) (5,2,R) (5,1,R) (5,0,R)
+(2,0,L) (2,1,L) (2,2,L) (2,3,L) (2,4,L) (2,5,L)   [2]   (6,5,R) (6,4,R) (6,3,R) (6,2,R) (6,1,R) (6,0,R)
+            (3,3,L) (3,4,L) (3,5,L)   [2]   (7,5,R) (7,4,R) (7,3,R)
+                        (0,6,L)   [8]   (4,6,R)
+                        (1,6,L)   [8]   (5,6,R)
+"""
+
+[keymap]
+layers = 7
+
+# 34-key layout (30 alpha + 4 thumb keys; outer columns remain available as standard keys on regular board)
+# Thumbs / 엄지: Left outer = Word-delete / Edit(4), Left inner = Symbol one-shot / Num(2) | Right inner = Space, Right outer = Han/Eng (User13)
+
+[[keymap.layer]] # 0 macOS base / 맥 기본: HRM A Ctrl, S Option, D Cmd, F Shift / J Shift, K Cmd, L Option, Enter(Ctrl) / inner-left top = Cmd+Shift+3
+name = "mac"
+keys = """
+Escape Q W E R T Y U I O P Backspace
+CapsLock MT(A, LCtrl, HRM) MT(S, LAlt, HRM) MT(D, LGui, HRM) MT(F, LShift, HRM) G H MT(J, RShift, HRM) MT(K, RGui, HRM) MT(L, RAlt, HRM) MT(Enter, RCtrl, HRM) Enter
+Tab MT(Z, LShift, SLASH_SHIFT) X C V B N MT(M, RShift, SLASH_SHIFT) Comma Dot MT(Slash, RShift, SLASH_SHIFT) RShift
+                                 LT(4, WM(Backspace, LAlt), SPC) No TH(OSL(3) , MO(2) , FH) Space No User13
+                                 WM(Kc3, LShift | LGui) MediaNextTrack
+                                 MissionControl MediaPlayPause
+"""
+
+[[keymap.layer]] # 1 Windows/Linux base / 윈도우(리눅스) 기본: L uses LAlt (avoid RAlt IME trigger), Enter uses LCtrl, inner-left top = PrintScreen
+name = "win"
+keys = """
+Escape Q W E R T Y U I O P Backspace
+CapsLock MT(A, LCtrl, HRM) MT(S, LAlt, HRM) MT(D, LGui, HRM) MT(F, LShift, HRM) G H MT(J, RShift, HRM) MT(K, RGui, HRM) MT(L, LAlt, HRM) MT(Enter, LCtrl, HRM) Enter
+Tab MT(Z, LShift, SLASH_SHIFT) X C V B N MT(M, RShift, SLASH_SHIFT) Comma Dot MT(Slash, RShift, SLASH_SHIFT) RShift
+                                 LT(4, WM(Backspace, LCtrl), SPC) No TH(OSL(6) , MO(2) , FH) Space No User13
+                                 PrintScreen MediaNextTrack
+                                 WM(Tab, LGui) MediaPlayPause
+"""
+
+[[keymap.layer]] # 2 Number layer / 숫자 레이어: hold left inner thumb (combined with Edit layer -> Fn layer 5)
+name = "num"
+keys = """
+_ Kc1 Kc2 Kc3 Kc4 Kc5 Kc6 Kc7 Kc8 Kc9 Kc0 _
+_ _ _ _ _ Grave Minus Equal LeftBracket RightBracket Backslash _
+_ No No No No No Semicolon Quote Comma Dot Slash _
+                                 _ _ _ _ _ _
+                                 _ _
+                                 _ _
+"""
+
+[[keymap.layer]] # 3 Symbol one-shot (macOS) / 기호 원샷(맥): tap left inner thumb; bottom-left row = Cmd+Z/X/C/V/Shift+Z
+name = "sym"
+keys = """
+_ WM(Kc1, LShift) WM(Kc2, LShift) WM(Kc3, LShift) WM(Kc4, LShift) WM(Kc5, LShift) WM(Kc6, LShift) WM(Kc7, LShift) WM(Kc8, LShift) WM(Kc9, LShift) WM(Kc0, LShift) _
+_ _ _ _ _ WM(Grave, LShift) WM(Minus, LShift) WM(Equal, LShift) WM(LeftBracket, LShift) WM(RightBracket, LShift) WM(Backslash, LShift) _
+_ WM(Z, LGui) WM(X, LGui) WM(C, LGui) WM(V, LGui) WM(Z, LShift | LGui) WM(Semicolon, LShift) WM(Quote, LShift) WM(Comma, LShift) WM(Dot, LShift) WM(Slash, LShift) _
+LShift _ _ _ _ _
+_ _
+_ _
+"""
+
+[[keymap.layer]] # 4 Edit/nav layer / 편집 레이어: hold left outer thumb (ESDF arrows, Esc, Tab, Shift+Tab, Home/End/PgUp/PgDn, Backspace/Delete)
+name = "nav"
+keys = """
+_ Escape No Up No No Home PageUp No No No _
+_ Tab Left Down Right No End PageDown No No No _
+_ WM(Tab, LShift) No No No No Backspace Delete Left Right No _
+                                 _ _ _ _ _ _
+                                 _ _
+                                 _ _
+"""
+
+[[keymap.layer]] # 5 Fn/Media/RGB/OS mode / F키·미디어·조명·맥/윈: tri_layer (2 + 4); User0 toggle, User8 bri-, User7 bri+, User1 next mode
+name = "fn"
+keys = """
+_ F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 _
+_ _ _ _ _ F11 F12 MediaPlayPause AudioVolDown AudioVolUp CapsLock _
+_ Bootloader User0 User8 User7 PDF(0) PDF(1) AudioMute MediaPrevTrack MediaNextTrack User1 _
+                                 _ _ _ _ _ _
+                                 _ _
+                                 _ _
+"""
+
+
+
+[[keymap.layer]] # 6 Symbol one-shot (Windows/Linux) / 기호 원샷(윈도우·리눅스): bottom-left row = Ctrl+Z/X/C/V/Y
+name = "sym_win"
+keys = """
+_ WM(Kc1, LShift) WM(Kc2, LShift) WM(Kc3, LShift) WM(Kc4, LShift) WM(Kc5, LShift) WM(Kc6, LShift) WM(Kc7, LShift) WM(Kc8, LShift) WM(Kc9, LShift) WM(Kc0, LShift) _
+_ _ _ _ _ WM(Grave, LShift) WM(Minus, LShift) WM(Equal, LShift) WM(LeftBracket, LShift) WM(RightBracket, LShift) WM(Backslash, LShift) _
+_ WM(Z, LCtrl) WM(X, LCtrl) WM(C, LCtrl) WM(V, LCtrl) WM(Y, LCtrl) WM(Semicolon, LShift) WM(Quote, LShift) WM(Comma, LShift) WM(Dot, LShift) WM(Slash, LShift) _
+LShift _ _ _ _ _
+_ _
+_ _
+"""
+
+[host]
+# Vial unlock combo / Vial 잠금 해제 키: [0,0] + [0,1] (requires Cargo feature host_lock)
+unlock_keys = [[0, 0], [0, 1]]
+
+[behavior]
+# Long one-shot timeout so symbol one-shot waits until the next keypress / 기호 원샷은 다음 키를 칠 때까지 대기
+one_shot = { timeout = "60s" }
+# Hold Num(2) + Edit(4) together for Fn(5) / 숫자(2)와 편집(4)을 함께 누르면 F키 레이어(5)
+tri_layer = { upper = 2, lower = 4, adjust = 5 }
+
+[behavior.morse]
+# Applied only when enable_flow_tap = true (disabled below for Korean double-consonant rolling)
+# flow tap 활성 프로필에만 적용(한글 쌍자음 롤링 보호를 위해 아래 프로필에서는 비활성)
+prior_idle_time = "150ms"
+
+[behavior.morse.profiles]
+# Home-row mods / 홈로우 수식(A S D F / J K L Enter): unilateral tap + permissive hold, flow tap off
+HRM = { enable_flow_tap = false, unilateral_tap = true, permissive_hold = true, hold_timeout = "220ms", gap_timeout = "220ms" }
+# Left inner thumb / 왼손 안쪽 엄지: hold_on_other_press for immediate number layer entry
+FH = { enable_flow_tap = false, hold_on_other_press = true, hold_timeout = "220ms", gap_timeout = "200ms" }
+# Mod-tap profile / 모디파이어 탭 프로필: permissive hold
+MODTAP = { enable_flow_tap = false, permissive_hold = true, hold_timeout = "220ms", gap_timeout = "200ms" }
+# Word-delete / Edit layer thumb / 단어 지우기·편집 엄지: normal_mode + quick_tap_timeout for repeat
+SPC = { enable_flow_tap = false, normal_mode = true, hold_timeout = "220ms", gap_timeout = "200ms", quick_tap_timeout = "200ms" }
+# Z/LShift, M/RShift, Slash/RShift: tap = char, hold = Shift, quick-tap hold = char repeat
+SLASH_SHIFT = { enable_flow_tap = false, unilateral_tap = true, permissive_hold = true, hold_timeout = "220ms", gap_timeout = "220ms", quick_tap_timeout = "220ms" }
+
+[rmk]
+# Eager (fast) debouncer: register immediately, ignore bounce for debounce_time ms
+# fast 디바운서는 누르는 즉시 입력하고 이후 이 시간(ms) 동안의 접점 변화를 무시한다
+debounce_time = 28
+
+[event]
+# Channel sizing for src/rgb_status.rs processor (syncs RGB settings, highlights, and layer heartbeat)
+# src/rgb_status.rs 조명 프로세서용 채널 조정(조명 설정·강조·레이어 heartbeat 동기화)
+layer_change.subs = 2
+layer_change.channel_size = 24
+keyboard.subs = 4
+action.subs = 1
+
+[storage]
+
+[split]
+connection = "serial"
+
+[split.central]
+rows = 4
+cols = 7
+row_offset = 0
+col_offset = 0
+serial = [{ instance = "PIO0", tx_pin = "PIN_12", rx_pin = "PIN_12" }]
+[split.central.matrix]
+matrix_type = "direct_pin"
+direct_pin_low_active = true
+direct_pins = [
+    ["PIN_22", "PIN_20", "PIN_23", "PIN_26", "PIN_29", "PIN_0", "PIN_4"],
+    ["PIN_19", "PIN_18", "PIN_24", "PIN_27", "PIN_1", "PIN_2", "PIN_8"],
+    ["PIN_17", "PIN_16", "PIN_25", "PIN_28", "PIN_3", "PIN_9", "_"],
+    ["_", "_", "_", "PIN_14", "PIN_15", "PIN_11", "_"],
+]
+debouncer = "fast"
+bootmagic = [0, 6]
+
+[[split.peripheral]]
+rows = 4
+cols = 7
+row_offset = 4
+col_offset = 0
+serial = [{ instance = "PIO0", tx_pin = "PIN_12", rx_pin = "PIN_12" }]
+[split.peripheral.matrix]
+matrix_type = "direct_pin"
+direct_pin_low_active = true
+direct_pins = [
+    ["PIN_8", "PIN_9", "PIN_3", "PIN_2", "PIN_1", "PIN_27", "PIN_25"],
+    ["PIN_11", "PIN_14", "PIN_4", "PIN_0", "PIN_28", "PIN_26", "PIN_23"],
+    ["PIN_15", "PIN_18", "PIN_5", "PIN_29", "PIN_20", "PIN_22", "_"],
+    ["_", "_", "_", "PIN_16", "PIN_17", "PIN_19", "_"],
+]
+debouncer = "fast"
+bootmagic = [0, 6]
+

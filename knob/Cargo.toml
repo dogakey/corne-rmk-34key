@@ -1,0 +1,73 @@
+[package]
+name = "rmk-rp2040"
+version = "0.2.0"
+authors = ["Haobo Gu <haobogu@outlook.com>"]
+description = "Keyboard firmware written in Rust"
+homepage = "https://github.com/dogakey/corne-rmk-34key"
+repository = "https://github.com/dogakey/corne-rmk-34key"
+readme = "../README.md"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+rmk = { path = "../rmk/rmk", default-features = false, features = ["defmt", "storage", "vial", "host_lock", "watchdog", "split", "rp2040", "hangul_init_korean"] }
+embassy-time = { version = "0.5", features = ["defmt"] }
+embassy-rp = { version = "0.10", features = [
+    "rp2040",
+    "defmt",
+    "time-driver",
+    "critical-section-impl",
+] }
+embassy-executor = { version = "0.10", features = [
+    "defmt",
+    "platform-cortex-m",
+    "executor-thread",
+] }
+embassy-futures = { version = "0.1", features = ["defmt"] }
+cortex-m-rt = "0.7.5"
+portable-atomic = { version = "1", features = ["critical-section"] }
+defmt = "1"
+defmt-rtt = "1"
+panic-probe = { version = "1", features = ["print-defmt"] }
+static_cell = "2"
+fixed = "1"
+
+# [features]
+# avoid having to use --allow-multiple-definition linker flag
+# on macOS with Apple Silicon at least
+# default = ["rp-pico/disable-intrinsics"]
+
+
+[build-dependencies]
+xz2 = "0.1.7"
+json = "0.12"
+const-gen = "1.6"
+
+# Split keyboard example
+[[bin]]
+name = "central"
+path = "src/central.rs"
+
+[[bin]]
+name = "peripheral"
+path = "src/peripheral.rs"
+
+[profile.dev]
+codegen-units = 1      # better optimizations
+debug = true
+opt-level = 1
+overflow-checks = true
+lto = false
+panic = 'unwind'
+
+[profile.release]
+codegen-units = 1       # better optimizations
+debug = true            # no overhead for bare-metal
+opt-level = "z"         # optimize for binary size
+overflow-checks = false
+lto = "fat"
+
+# RP2040 USB remote wakeup (created by scripts/setup.sh).
+# RP2040 USB 원격 깨우기 (scripts/setup.sh가 생성).
+[patch.crates-io]
+embassy-rp = { path = "../embassy-rp-0.10.0" }
