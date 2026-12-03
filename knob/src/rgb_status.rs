@@ -22,7 +22,7 @@
 //!     0x70~0x7D 강조 상태 확정: 0x70 | 상태(HL_*) — 이때 받아 둔 마스크를 highlight 에 적용
 //!     0x7E      오른쪽 Caps Lock 점등 마스크 확정(HL_CAPS_MASK) — 받아 둔 마스크를 caps_mask 에 적용
 //!     0x7F      오른쪽 한/영 키 위치 마스크 확정(HL_HANGUL_MASK) — 받아 둔 마스크를 hangul_mask 에 적용
-//!     0x80~0xFF 조명 설정 프레임(field 0~6 = Settings, field 7 = 주변 밝기 단계)
+//!     0x80~0xFF 조명 설정 프레임(field 0~7 = Settings; field 5 = val 상위 4비트, field 7 = val 하위 4비트)
 //!   2초마다 실제 레이어 값 하나를 보내 연결 heartbeat 로 쓴다. 설정·한/영·Caps·강조 전체 재전송은 오른쪽 키 입력이
 //!   RESYNC_IDLE 동안 없을 때만 4단계로 나눠 보내고(24슬롯 채널 여유 유지), 그 밖에는 바뀐 마스크 조각만 보낸다.
 //! - 좌우 시리얼은 한 선을 번갈아 쓰는 반이중이라 양쪽이 동시에 보내면 메시지가 깨져 버려지고, RMK 는 재전송도
@@ -33,9 +33,6 @@
 //!   양쪽 조명을 끈다(노트북 덮개 닫힘용). 저장된 설정은 바꾸지 않고, 오른쪽에는 enabled=0 프레임으로 전달한다.
 //!   잠든 호스트·충전기에 꽂은 경우도 Configured 가 아니므로 꺼진다. 호스트 도구 없이 동작하는 부분은 여기까지다.
 //!   오른쪽은 왼쪽 신호를 한 번도 받지 못한 동안 꺼 두고, 받은 뒤 끊기면 빨강.
-//! - 주변 밝기: 같은 CustomSetValue 값의 상위 4비트 = 단계(1 가장 어둡게 ~ 15 원래 밝기, 0 = 호스트 정보 없음 → 원래 밝기).
-//!   맥 쪽 도구가 조도 센서로 정해 보낸다. 강조·번쩍임까지 포함한 최종 프레임에 단계/15 를 곱하고(Engine::show),
-//!   0이 아닌 색은 최소 1을 남겨 완전히 꺼지지 않게 한다. 저장 설정과 별개이고 오른쪽에는 field 7 프레임으로 보낸다.
 
 // central·peripheral 바이너리가 이 모듈을 공유하므로 각자 상대편 구조체는 안 씀
 #![allow(dead_code)]
@@ -64,11 +61,22 @@ embassy_rp::bind_interrupts!(pub struct LedIrqs {
 });
 
 const NUM_LEDS: usize = 23;
-/// 밝기 상한(공장 QMK 의 max_brightness 50 은 너무 어두워 전체 범위를 쓴다. 전류는 POWER_SUM_LIMIT 로 제한)
-const MAX_BRIGHTNESS: u16 = 255;
-/// 절반당 R+G+B 합계 상한(전류 보호). 채널 하나 255 ≈ 12mA 가정 → 5100 ≈ 240mA/절반,
-/// 양쪽 ≈ 480mA. 넘으면 프레임 전체를 같은 비율로 낮춘다(전체 흰색 최대밝기는 약 1/3로 제한됨).
-const POWER_SUM_LIMIT: u32 = 5100;
+/// Total USB current budget for the keyboard (mA, USB descriptor max power)
+/// 키보드 전체 최대 USB 전류 예산(mA, USB 기술자 신고값)
+const USB_BUDGET_MA: u32 = 450;
+/// Non-LED current draw (mA, estimated: 2 controllers + 46 LEDs idle + misc)
+/// LED 외 소비 전류(mA, 추정: 컨트롤러 2개 + LED 46개 대기 + 기타)
+const NON_LED_MA: u32 = 100;
+/// Allowed share of the LED current budget (%, safety margin)
+/// LED 할당 전류 중 허용 비율(%, 안전 여유)
+const LED_MARGIN_PCT: u32 = 80;
+/// Current draw of one channel at 255 (mA, nominal estimate)
+/// 채널 하나 최대값(255)일 때 소비 전류(mA, 추정)
+const MA_PER_CH255: u32 = 12;
+/// Per-half R+G+B sum cap for current protection (2975 with defaults); scales the frame down uniformly when exceeded.
+/// 절반당 R+G+B 합계 상한(전류 보호, 기본값 기준 2975). 넘으면 프레임 전체를 같은 비율로 낮춘다.
+const POWER_SUM_LIMIT: u32 =
+    (USB_BUDGET_MA - NON_LED_MA) * LED_MARGIN_PCT / 100 / 2 * 255 / MA_PER_CH255;
 const LINK_TIMEOUT: Duration = Duration::from_secs(5);
 const HEARTBEAT: Duration = Duration::from_secs(2);
 /// 오른쪽 키 입력이 이만큼 없을 때만 설정·강조 전체를 재전송(오른쪽이 보내는 중일 때 충돌을 피함)
@@ -79,7 +87,7 @@ const RELEASE_RESEND: [Duration; 2] = [Duration::from_millis(30), Duration::from
 const MAX_RESEND: usize = 8;
 const SAVE_DELAY: Duration = Duration::from_secs(3);
 const STORAGE_SLOT: u8 = 0;
-const SETTINGS_VERSION: u8 = 2; // 2: 기본값 변경(밝기 상향) — 이전 저장값(밝기 3/15) 초기화
+const SETTINGS_VERSION: u8 = 3; // 3: 8-bit val (0~255), migrates v2 val*17 / val 8비트(0~255) 확장 — 버전 2 저장값은 val×17로 변환해 이어받음
 
 // ---------------------------------------------------------------------------
 // LED 배치표: QMK crkbd rev4_1/standard/keyboard.json rgb_matrix.layout 그대로
@@ -151,7 +159,7 @@ impl Mode {
     }
 }
 
-/// val·sat·speed는 0~15 단계(스플릿 프레임 4비트에 맞춤), hue는 0~255
+/// sat/speed: 0~15 (4-bit split frame), hue/val: 0~255 / sat·speed는 0~15 단계(스플릿 프레임 4비트에 맞춤), hue·val은 0~255
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Settings {
     enabled: bool,
@@ -169,7 +177,7 @@ impl Settings {
         mode: Mode::CycleLeftRight as u8, // 기본 = 왼→오 무지개
         hue: 0,
         sat: 15,
-        val: 12,
+        val: 204,
         speed: 7,
     };
     fn to_bytes(self) -> [u8; 8] {
@@ -185,21 +193,27 @@ impl Settings {
         ]
     }
     fn from_bytes(b: &[u8]) -> Option<Self> {
-        if b.len() < 7 || b[0] != SETTINGS_VERSION {
+        if b.len() < 7 {
             return None;
         }
+        let val = match b[0] {
+            SETTINGS_VERSION => b[5],
+            2 => b[5].min(15) * 17,
+            _ => return None,
+        };
         Some(Self {
             enabled: b[1] & 1 != 0,
             layer_indicator: b[1] & 2 != 0,
             mode: b[2] % MODE_COUNT,
             hue: b[3],
             sat: b[4].min(15),
-            val: b[5].min(15),
+            val,
             speed: b[6].min(15),
         })
     }
-    /// 스플릿 프레임: 0x80 | field<<4 | nibble
-    fn frames(&self) -> [u8; 7] {
+    /// Split frame: 0x80 | field<<4 | nibble (field 5 = val high nibble, field 7 = val low nibble)
+    /// 스플릿 프레임: 0x80 | field<<4 | nibble (field 5 = val 상위 4비트, field 7 = val 하위 4비트)
+    fn frames(&self) -> [u8; 8] {
         let f = |field: u8, v: u8| 0x80 | (field << 4) | (v & 0x0F);
         [
             f(0, self.enabled as u8 | (self.layer_indicator as u8) << 1),
@@ -207,8 +221,9 @@ impl Settings {
             f(2, self.hue >> 4),
             f(3, self.hue & 0x0F),
             f(4, self.sat),
-            f(5, self.val),
+            f(5, self.val >> 4),
             f(6, self.speed),
+            f(7, self.val & 0x0F),
         ]
     }
     fn apply_frame(&mut self, frame: u8) {
@@ -222,24 +237,67 @@ impl Settings {
             2 => self.hue = (self.hue & 0x0F) | (v << 4),
             3 => self.hue = (self.hue & 0xF0) | v,
             4 => self.sat = v,
-            5 => self.val = v,
+            5 => self.val = (self.val & 0x0F) | (v << 4),
             6 => self.speed = v,
+            7 => self.val = (self.val & 0xF0) | v,
             _ => {}
         }
-    }
-    /// 0~15 단계 → 실제 밝기 0~MAX_BRIGHTNESS
-    fn brightness(&self) -> u8 {
-        (self.val as u16 * MAX_BRIGHTNESS / 15) as u8
     }
     fn sat8(&self) -> u8 {
         (self.sat as u16 * 255 / 15) as u8
     }
 }
 
+/// Brightness up key (User7): ~+25% proportional step, min +1, max 255
+/// 밝기 올림 키(User7): 약 +25% 비율 단계, 최소 +1, 최대 255
+fn step_val_up(val: u8) -> u8 {
+    ((val as u16 + 1).max(val as u16 * 5 / 4)).min(255) as u8
+}
+
+/// Brightness down key (User8): ~-20% proportional step, min -1, floor 1 (use User0 to turn off)
+/// 밝기 내림 키(User8): 약 -20% 비율 단계, 최소 -1, 최저 1(끄기는 User0)
+fn step_val_down(val: u8) -> u8 {
+    (val.saturating_sub(1).min((val as u16 * 4 / 5) as u8)).max(1)
+}
+
+/// Dark state check (USB not configured or host VIA CustomSetValue bit 0 = 1; upper bits ignored)
+/// 소등 여부 판정(USB 미연결 또는 호스트 VIA CustomSetValue 비트 0 = 1). 상위 비트는 무시한다.
+fn is_dark(usb_configured: bool, custom_value: u8) -> bool {
+    !usb_configured || custom_value & 1 != 0
+}
+
 // ---------------------------------------------------------------------------
 // 색 계산
 // ---------------------------------------------------------------------------
 type Rgb = (u8, u8, u8);
+
+/// Per-channel brightness scaling: ceil(c * val / 255). Returns 0 if c==0 or val==0, else >= 1.
+/// 채널별 밝기 적용: ceil(c * val / 255). c=0 또는 val=0이면 0, 그 외 0이 아닌 채널은 1 이상 유지.
+fn scale_channel(c: u8, val: u8) -> u8 {
+    ((c as u32 * val as u32 + 254) / 255) as u8
+}
+
+/// Single-stage RGB brightness scaling / RGB 밝기 단일 단계 적용
+fn scale_rgb(c: Rgb, val: u8) -> Rgb {
+    (scale_channel(c.0, val), scale_channel(c.1, val), scale_channel(c.2, val))
+}
+
+/// Final output stage: apply brightness to every LED, then apply POWER_SUM_LIMIT.
+/// 출력 직전 단일 단계: 모든 LED에 밝기 적용 후 전류 상한(POWER_SUM_LIMIT) 적용.
+fn apply_brightness_and_limit(colors: &[Rgb; NUM_LEDS], val: u8) -> [Rgb; NUM_LEDS] {
+    let mut limited = *colors;
+    for c in limited.iter_mut() {
+        *c = scale_rgb(*c, val);
+    }
+    let sum: u32 = limited.iter().map(|c| c.0 as u32 + c.1 as u32 + c.2 as u32).sum();
+    if sum > POWER_SUM_LIMIT {
+        for c in limited.iter_mut() {
+            let f = |x: u8| (x as u32 * POWER_SUM_LIMIT / sum) as u8;
+            *c = (f(c.0), f(c.1), f(c.2));
+        }
+    }
+    limited
+}
 
 /// QMK hsv_to_rgb와 같은 방식(h,s,v 0~255)
 fn hsv(h: u8, s: u8, v: u8) -> Rgb {
@@ -551,7 +609,6 @@ fn resolve_highlight_state(layer: u8, hangul_down: bool, mods: ModState, mode: u
 /// 스플릿 프레임(LayerChangeEvent 바이트) 해석(peripheral 수신부와 호스트 시험 공용)
 fn decode_split_frame(
     v: u8,
-    dim: &mut u8,
     settings: &mut Settings,
     pending_mask: &mut u32,
     highlight: &mut Highlight,
@@ -559,8 +616,7 @@ fn decode_split_frame(
     caps_mask: &mut u32,
 ) {
     match v {
-        0xF0..=0xFF => *dim = v & 0x0F,
-        0x80..=0xEF => settings.apply_frame(v),
+        0x80..=0xFF => settings.apply_frame(v),
         0x70..=0x7F => {
             let state = v & 0x0F;
             if state == HL_HANGUL_MASK {
@@ -692,8 +748,6 @@ struct Engine {
     drop_tick: Instant,
     rng: u32,
     last: [Rgb; NUM_LEDS],
-    /// 주변 밝기 단계(0 = 원래 밝기, 1~15 = 단계/15 배)
-    dim: u8,
 }
 
 impl Engine {
@@ -712,7 +766,6 @@ impl Engine {
             drop_tick: now,
             rng: 0x1234_5678 ^ now.as_ticks() as u32,
             last: [(1, 1, 1); NUM_LEDS], // 첫 write가 반드시 일어나게
-            dim: 0,
         }
     }
 
@@ -741,30 +794,14 @@ impl Engine {
 
     fn fill(&mut self, c: Rgb) {
         let colors = [c; NUM_LEDS];
-        self.show(&colors);
+        self.show(&colors, 255);
     }
 
-    fn show(&mut self, colors: &[Rgb; NUM_LEDS]) {
-        let mut limited = *colors;
-        if (1..15).contains(&self.dim) {
-            // 올림으로 나눠 0이 아닌 채널은 1 이상 남긴다(가장 어두운 단계에서도 꺼지지 않게)
-            let d = self.dim as u32;
-            for c in limited.iter_mut() {
-                let f = |x: u8| ((x as u32 * d + 14) / 15) as u8;
-                *c = (f(c.0), f(c.1), f(c.2));
-            }
-        }
-        let sum: u32 = limited.iter().map(|c| c.0 as u32 + c.1 as u32 + c.2 as u32).sum();
-        if sum > POWER_SUM_LIMIT {
-            for c in limited.iter_mut() {
-                let f = |x: u8| (x as u32 * POWER_SUM_LIMIT / sum) as u8;
-                *c = (f(c.0), f(c.1), f(c.2));
-            }
-        }
-        let colors = &limited;
-        if *colors != self.last {
-            self.last = *colors;
-            self.leds.write(colors);
+    fn show(&mut self, colors: &[Rgb; NUM_LEDS], val: u8) {
+        let limited = apply_brightness_and_limit(colors, val);
+        if limited != self.last {
+            self.last = limited;
+            self.leds.write(&limited);
         }
     }
 
@@ -800,12 +837,13 @@ impl Engine {
                 *c = CAPS_ON_RGB;
             }
         }
-        self.show(&out);
+        self.show(&out, s.val);
     }
 
-    /// 현재 효과의 한 프레임
+    /// One frame of the current effect at full brightness 255 (brightness is applied once in show())
+    /// 현재 효과의 한 프레임(최대 밝기 255 기준, 밝기는 show()에서 단일 단계로 적용)
     fn effect(&mut self, s: &Settings) -> [Rgb; NUM_LEDS] {
-        let v = s.brightness();
+        let v: u8 = 255;
         let now = Instant::now();
         let t_ms = now.duration_since(self.start).as_millis() as u32;
         // speed 0~15 → 시간 배율 1~16
@@ -818,8 +856,8 @@ impl Engine {
         match Mode::from_u8(s.mode) {
             Mode::Solid => out = [hsv(hue, sat, v); NUM_LEDS],
             Mode::Breathing => {
-                let b = tri(phase) as u16;
-                out = [hsv(hue, sat, (v as u16 * (b + 32) / 287) as u8); NUM_LEDS];
+                let b = tri(phase) as u32;
+                out = [hsv(hue, sat, (v as u32 * (b + 32) / 287) as u8); NUM_LEDS];
             }
             Mode::CycleAll => out = [hsv(hue.wrapping_add(phase), sat.max(128), v); NUM_LEDS],
             Mode::CycleLeftRight => {
@@ -911,7 +949,7 @@ impl Engine {
                 for i in 0..NUM_LEDS {
                     // 차가움(파랑 170) → 뜨거움(빨강 0)
                     let hh = 170u16.saturating_sub(self.heat[i] as u16 * 170 / 255) as u8;
-                    let vv = (v as u16 * (40 + self.heat[i] as u16) / 295) as u8;
+                    let vv = (v as u32 * (40 + self.heat[i] as u32) / 295) as u8;
                     out[i] = hsv(hh, 255, vv);
                 }
             }
@@ -1006,7 +1044,6 @@ impl<'a> CentralRgb<'a> {
         for f in self.shown().frames() {
             publish_event(LayerChangeEvent(f));
         }
-        publish_event(LayerChangeEvent(0xF0 | self.engine.dim));
     }
 
     fn send_mask_nibbles(&mut self, mask: u32, full: bool) {
@@ -1203,8 +1240,8 @@ impl<'a> CentralRgb<'a> {
             4 => s.hue = s.hue.wrapping_sub(8),
             5 => s.sat = (s.sat + 1).min(15),
             6 => s.sat = s.sat.saturating_sub(1),
-            7 => s.val = (s.val + 1).min(15),
-            8 => s.val = s.val.saturating_sub(1),
+            7 => s.val = step_val_up(s.val),
+            8 => s.val = step_val_down(s.val),
             9 => s.speed = (s.speed + 1).min(15),
             10 => s.speed = s.speed.saturating_sub(1),
             11 => s.layer_indicator = !s.layer_indicator,
@@ -1231,11 +1268,9 @@ impl<'a> CentralRgb<'a> {
         }
         // 상태 변경 이벤트는 부팅 직후 구독 전에 지나갈 수 있어 매번 현재 상태를 읽는다
         let host = rmk::host::CUSTOM_VALUE.load(Ordering::Relaxed);
-        let dark = !matches!(rmk::host::usb_state(), UsbState::Configured) || host & 1 != 0;
-        let dim = host >> 4;
-        if dark != self.dark || dim != self.engine.dim {
+        let dark = is_dark(matches!(rmk::host::usb_state(), UsbState::Configured), host);
+        if dark != self.dark {
             self.dark = dark;
-            self.engine.dim = dim;
             self.send_settings();
         }
         let (left, right, left_hangul, right_hangul, left_caps, right_caps, left_entry) = self.compute();
@@ -1403,7 +1438,6 @@ impl PeripheralRgb {
         self.last_seen = Some(Instant::now());
         decode_split_frame(
             event.0,
-            &mut self.engine.dim,
             &mut self.settings,
             &mut self.pending_mask,
             &mut self.highlight,

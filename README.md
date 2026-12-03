@@ -16,8 +16,8 @@ Corne v4(foostan crkbd rev4.1, RP2040 유선 스플릿)용 **비공식** 34키 [
 |---|---|---|
 | 대상 보드 | Corne v4 (RP2040, 인코더 없음) | Corne v4 (RP2040, 좌우 인코더 각 1개, `PIN_6`/`PIN_7`) |
 | 34키 배열·홈로우·한/영·RGB | 동일 | 동일 |
-| 바깥 열 6칸 | 기본 키 유지 (`Esc`/`Caps`/`Tab`, `Backspace`/`Enter`/`RShift`) | 비움 (`No`) |
-| 안쪽 추가 키 4칸 | 왼쪽 위만 화면 캡처, 나머지 비움 | 왼쪽 위 화면 캡처, 아래 두 칸 `MissionControl`/`Win+Tab`·`MediaPlayPause` |
+| 바깥 열 6칸 | 기본 키 유지 (`Esc`/`Caps`/`Tab`, `Backspace`/`Enter`/`RShift`) | 동일 |
+| 안쪽 추가 키 4칸 | 위: 화면 캡처·다음 곡, 아래: `MissionControl`/`Win+Tab`·재생/정지 | 동일 |
 | 기본 시작 레이어(저장값 없을 때) | 레이어 1 (Windows/Linux, `default_layer_win`) | 레이어 0 (macOS) |
 | 로터리 인코더 | 없음 | 왼쪽 밝기(`BrightnessUp`/`Down`), 오른쪽 볼륨(`AudioVolUp`/`Down`) |
 
@@ -66,16 +66,18 @@ Corne v4(foostan crkbd rev4.1, RP2040 유선 스플릿)용 **비공식** 34키 [
 - 레이어(2~6)·한/영 누름·수식키(Cmd/Win/Ctrl/Alt/Shift)가 활성이면 쓸 수 있는 키만 상태색으로 켜고 나머지를 끕니다.
 - 수식키를 두 개 이상 함께 누르면 눌린 수식키 모두에 해당하는 키만 연두색으로 켭니다. Enter는 Ctrl·Cmd·Shift·Alt 강조에 포함됩니다(Win 제외).
 - 한/영 키는 평상시 회색, 누르는 동안 흰색으로 표시하고, 호스트 Caps Lock이 켜지면 Caps Lock 키를 흰색으로 표시합니다. USB가 절전 상태가 되면 자동으로 꺼집니다.
+- 밝기는 0~255 8비트 단일 단계로 효과와 상태 강조 모두에 적용됩니다. 밝기 키(`User7`/`User8`)는 약 25% 비율 단계로 오르내리며 최소값은 1입니다(끄기는 조명 토글 `User0` 사용).
+- 전류 보호 상한은 `(USB_BUDGET_MA - NON_LED_MA) * LED_MARGIN_PCT / 100 / 2 * 255 / MA_PER_CH255` 식으로 계산해 절반당 R+G+B 합이 넘으면 프레임 전체를 같은 비율로 낮춥니다.
 - 채터링 방지는 `fast`(eager) 디바운서 `28ms`입니다.
 
 ## 레이아웃 표
 
 아래 표는 `regular/keyboard.toml`과 `knob/keyboard.toml` 기준입니다.
-`regular`는 좌우 바깥 열(열 0·11)에 기본 키가 있고, `knob`은 바깥 열이 비어(`No`) 있습니다.
+두 버전 모두 좌우 바깥 열(열 0·11)에 기본 키가 있습니다.
 
 ### 레이어 0 (macOS 기본) / 레이어 1 (Windows·Linux 기본)
 
-| 줄 | 0 (`regular`만) | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 (`regular`만) |
+| 줄 | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | 0 | Esc | Q | W | E | R | T | Y | U | I | O | P | Backspace |
 | 1 | Caps | A (Ctrl) | S (Alt) | D (Gui) | F (Shift) | G | H | J (Shift) | K (Gui) | L (Alt\*) | Enter (Ctrl\*) | Enter |
@@ -85,7 +87,8 @@ Corne v4(foostan crkbd rev4.1, RP2040 유선 스플릿)용 **비공식** 34키 [
 - `*` macOS(레이어 0): `L` 홀드=`RAlt`, `Enter` 홀드=`RCtrl`, 단어 지우기=`Option+Backspace`, 기호 원샷=레이어 3.
 - `*` Windows/Linux(레이어 1): `L` 홀드=`LAlt`, `Enter` 홀드=`LCtrl`, 단어 지우기=`Ctrl+Backspace`, 기호 원샷=레이어 6.
 - 안쪽 추가 키 위쪽 왼쪽(`0,6`): macOS `Cmd+Shift+3`, Windows/Linux `PrintScreen`.
-- 안쪽 추가 키 아래쪽(`knob`만): 왼쪽 `MissionControl`(macOS) / `Win+Tab`(Windows), 오른쪽 `MediaPlayPause`.
+- 안쪽 추가 키 위쪽 오른쪽: 다음 곡(`MediaNextTrack`).
+- 안쪽 추가 키 아래쪽: 왼쪽 `MissionControl`(macOS) / `Win+Tab`(Windows), 오른쪽 재생/정지(`MediaPlayPause`).
 
 ### 레이어 2: 숫자 (왼손 안쪽 엄지 누름)
 
@@ -122,14 +125,14 @@ Corne v4(foostan crkbd rev4.1, RP2040 유선 스플릿)용 **비공식** 34키 [
 |---|---|---|---|---|---|---|---|---|---|---|
 | 0 | Esc | `No` | ↑ | `No` | `No` | Home | PgUp | `No` | `No` | `No` |
 | 1 | Tab | ← | ↓ | → | `No` | End | PgDn | `No` | `No` | `No` |
-| 2 | Shift+Tab | `No` | `No` | `No` | `No` | Backspace | Delete | `No` | `No` | `No` |
+| 2 | Shift+Tab | `No` | `No` | `No` | `No` | Backspace | Delete | ← | → | `No` |
 
 ### 레이어 5: 기능·미디어·조명·OS 전환 (숫자 + 편집 엄지 동시 누름)
 
 | 줄 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 0 | F1 | F2 | F3 | F4 | F5 | F6 | F7 | F8 | F9 | F10 |
-| 1 | `_` | `_` | `_` | `_` | F11 | F12 | 재생/정지 | 볼륨− | 볼륨+ | `No` |
+| 1 | `_` | `_` | `_` | `_` | F11 | F12 | 재생/정지 | 볼륨− | 볼륨+ | CapsLock |
 | 2 | Bootloader | 조명 켬/끔 (`User0`) | 밝기− (`User8`) | 밝기+ (`User7`) | macOS 모드 (`PDF(0)`) | Windows 모드 (`PDF(1)`) | 음소거 | 이전 곡 | 다음 곡 | 다음 조명 효과 (`User1`) |
 
 ## 직접 빌드하기

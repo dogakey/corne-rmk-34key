@@ -16,8 +16,8 @@ Keymaps and layers can be edited live in [Vial](https://get.vial.today/) and are
 |---|---|---|
 | Target board | Corne v4 (RP2040, no encoders) | Corne v4 (RP2040, 1 encoder per half on `PIN_6`/`PIN_7`) |
 | 34-key layout, HRM, Han/Eng, RGB | Same | Same |
-| Outer columns (6 keys) | Standard keys kept (`Esc`/`Caps`/`Tab`, `Backspace`/`Enter`/`RShift`) | Unused (`No`) |
-| Inner extra keys (4 keys) | Top-left screenshot key; others unused | Top-left screenshot key; bottom pair `MissionControl`/`Win+Tab` & `MediaPlayPause` |
+| Outer columns (6 keys) | Standard keys kept (`Esc`/`Caps`/`Tab`, `Backspace`/`Enter`/`RShift`) | Same |
+| Inner extra keys (4 keys) | Top: screenshot & next track; bottom: `MissionControl`/`Win+Tab` & play/pause | Same |
 | Initial base layer (fresh flash) | Layer 1 (Windows/Linux, `default_layer_win`) | Layer 0 (macOS) |
 | Rotary encoders | None | Left: brightness (`BrightnessUp`/`Down`), Right: volume (`AudioVolUp`/`Down`) |
 
@@ -66,16 +66,18 @@ Hold for the modifier, tap for the character.
 - When layers 2–6, Han/Eng hold, or modifiers (Cmd/Win/Ctrl/Alt/Shift) are active, only relevant keys are lit in their status color while others turn off.
 - When two or more modifiers are held, only keys shared by every held modifier's highlight list light up in lime green. Enter is included in the Ctrl, Cmd, Shift, and Alt highlights (not Win).
 - The Han/Eng key stays dim grey when idle and white while held; the Caps Lock key lights white while host Caps Lock is active. Lighting turns off automatically when USB is suspended.
+- Brightness uses an 8-bit `0–255` range applied in a single final stage to both effects and status highlights. Brightness keys (`User7`/`User8`) adjust in ~25% proportional steps down to a minimum of `1` (use the RGB toggle `User0` to turn lighting off).
+- Current limiting computes the per-half R+G+B sum cap as `(USB_BUDGET_MA - NON_LED_MA) * LED_MARGIN_PCT / 100 / 2 * 255 / MA_PER_CH255` and scales the entire frame down uniformly when exceeded.
 - Uses RMK's `fast` (eager) debouncer at `28 ms`.
 
 ## Keymap Tables
 
 Derived directly from `regular/keyboard.toml` and `knob/keyboard.toml`.
-`regular` keeps standard keys on the outer columns (cols 0 and 11); `knob` leaves them empty (`No`).
+Both variants keep standard keys on the outer columns (cols 0 and 11).
 
 ### Layer 0 (macOS base) / Layer 1 (Windows & Linux base)
 
-| Row | 0 (`regular` only) | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 (`regular` only) |
+| Row | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | 0 | Esc | Q | W | E | R | T | Y | U | I | O | P | Backspace |
 | 1 | Caps | A (Ctrl) | S (Alt) | D (Gui) | F (Shift) | G | H | J (Shift) | K (Gui) | L (Alt\*) | Enter (Ctrl\*) | Enter |
@@ -85,7 +87,8 @@ Derived directly from `regular/keyboard.toml` and `knob/keyboard.toml`.
 - `*` macOS (Layer 0): `L` hold = `RAlt`, `Enter` hold = `RCtrl`, Del word = `Option+Backspace`, Symbol one-shot = Layer 3.
 - `*` Windows/Linux (Layer 1): `L` hold = `LAlt`, `Enter` hold = `LCtrl`, Del word = `Ctrl+Backspace`, Symbol one-shot = Layer 6.
 - Inner-left top extra key (`0,6`): `Cmd+Shift+3` on macOS, `PrintScreen` on Windows/Linux.
-- Inner bottom extra keys (`knob` only): left `MissionControl` (macOS) / `Win+Tab` (Windows), right `MediaPlayPause`.
+- Inner-right top extra key: next track (`MediaNextTrack`).
+- Inner bottom extra keys: left `MissionControl` (macOS) / `Win+Tab` (Windows), right play/pause (`MediaPlayPause`).
 
 ### Layer 2: Numbers (hold left inner thumb)
 
@@ -122,14 +125,14 @@ Derived directly from `regular/keyboard.toml` and `knob/keyboard.toml`.
 |---|---|---|---|---|---|---|---|---|---|---|
 | 0 | Esc | `No` | ↑ | `No` | `No` | Home | PgUp | `No` | `No` | `No` |
 | 1 | Tab | ← | ↓ | → | `No` | End | PgDn | `No` | `No` | `No` |
-| 2 | Shift+Tab | `No` | `No` | `No` | `No` | Backspace | Delete | `No` | `No` | `No` |
+| 2 | Shift+Tab | `No` | `No` | `No` | `No` | Backspace | Delete | ← | → | `No` |
 
 ### Layer 5: Function / Media / RGB / OS Mode (hold Num + Edit thumbs together)
 
 | Row | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 0 | F1 | F2 | F3 | F4 | F5 | F6 | F7 | F8 | F9 | F10 |
-| 1 | `_` | `_` | `_` | `_` | F11 | F12 | Play/Pause | Vol− | Vol+ | `No` |
+| 1 | `_` | `_` | `_` | `_` | F11 | F12 | Play/Pause | Vol− | Vol+ | CapsLock |
 | 2 | Bootloader | RGB Toggle (`User0`) | Bri− (`User8`) | Bri+ (`User7`) | macOS mode (`PDF(0)`) | Windows mode (`PDF(1)`) | Mute | Prev | Next | Next RGB Mode (`User1`) |
 
 ## Build from Source
