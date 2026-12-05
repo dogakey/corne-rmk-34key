@@ -96,8 +96,7 @@ Both variants keep standard keys on the outer columns (cols 0 and 11).
 |---|---|---|---|---|---|---|---|---|---|---|
 | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 0 |
 | 1 | `_` | `_` | `_` | `_` | `` ` `` | `-` | `=` | `[` | `]` | `\` |
-| 2 (`regular`) | `No` | `No` | `No` | `No` | `No` | `;` | `'` | `,` | `.` | `/` |
-| 2 (`knob`) | `(` | `)` | `_` | `+` | `:` | `;` | `'` | `,` | `.` | `/` |
+| 2 | `No` | `No` | `No` | `No` | `No` | `;` | `'` | `,` | `.` | `/` |
 
 ### Layer 3: Symbol one-shot, macOS (tap left inner thumb)
 
