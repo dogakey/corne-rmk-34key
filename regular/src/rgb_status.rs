@@ -13,7 +13,7 @@
 //! - 레이어 진입 키(왼쪽 TH·단어 지우기 키): 레이어가 열린 동안 그 레이어 색으로 켠다(L2 TH, L3·L6 TH, L4 단어 지우기,
 //!   L5 둘 다). 레이어가 열려 있지 않으면 단어 지우기 키는 가장 약한 빨강, 누르는 동안 흰색. 상태 강조보다 우선.
 //! - 수식 강조 색은 키 이름으로 정한다: Cmd 회청색, Win 파랑, Ctrl 청록, Alt 초록, Shift 분홍.
-//! - Caps Lock(호스트 LED 상태): 호스트의 Caps Lock 이 켜져 있는 동안 실시간 키맵의 KC_CAPS 키 LED 를
+//! - Caps Lock(호스트 LED 상태): 호스트의 Caps Lock 이 켜져 있는 동안 실시간 키맵의 KC_CAPS 키와 한/영 키 LED 를
 //!   흰색(200,200,200)으로 켠다. 다른 상태 강조 중에도 유지하며, 조명 끔·USB 절전·소등 요청 시 꺼진다.
 //! - 조절 키 = Vial User 키 USER00~USER12(vial.json customKeycodes). 12 = 무지개(Cycle Left/Right)로 바로 전환. 왼쪽(central)이 처리·저장.
 //! - 좌우 동기화: RMK 유선 스플릿은 사용자 메시지를 못 보내므로 LayerChangeEvent 값을 나눠 쓴다.
@@ -211,12 +211,19 @@ impl Settings {
             speed: b[6].min(15),
         })
     }
-    /// Split frame: 0x80 | field<<4 | nibble (field 5 = val high nibble, field 7 = val low nibble)
-    /// 스플릿 프레임: 0x80 | field<<4 | nibble (field 5 = val 상위 4비트, field 7 = val 하위 4비트)
-    fn frames(&self) -> [u8; 8] {
+    /// Split frame: 0x80 | field<<4 | nibble
+    /// field 0: bit0=enabled, bit1=layer_indicator, bit2=mac_mode (default layer 0)
+    /// field 5 = val high nibble, field 7 = val low nibble
+    /// 스플릿 프레임: 0x80 | field<<4 | nibble
+    /// field 0: bit0=enabled, bit1=layer_indicator, bit2=mac_mode(기본 레이어 0)
+    /// field 5 = val 상위 4비트, field 7 = val 하위 4비트
+    fn frames(&self, mac_mode: bool) -> [u8; 8] {
         let f = |field: u8, v: u8| 0x80 | (field << 4) | (v & 0x0F);
         [
-            f(0, self.enabled as u8 | (self.layer_indicator as u8) << 1),
+            f(
+                0,
+                self.enabled as u8 | ((self.layer_indicator as u8) << 1) | ((mac_mode as u8) << 2),
+            ),
             f(1, self.mode),
             f(2, self.hue >> 4),
             f(3, self.hue & 0x0F),
@@ -226,12 +233,13 @@ impl Settings {
             f(7, self.val & 0x0F),
         ]
     }
-    fn apply_frame(&mut self, frame: u8) {
+    fn apply_frame(&mut self, frame: u8, mac_mode: &mut bool) {
         let v = frame & 0x0F;
         match (frame >> 4) & 0x07 {
             0 => {
                 self.enabled = v & 1 != 0;
                 self.layer_indicator = v & 2 != 0;
+                *mac_mode = v & 4 != 0;
             }
             1 => self.mode = v % MODE_COUNT,
             2 => self.hue = (self.hue & 0x0F) | (v << 4),
@@ -282,12 +290,18 @@ fn scale_rgb(c: Rgb, val: u8) -> Rgb {
     (scale_channel(c.0, val), scale_channel(c.1, val), scale_channel(c.2, val))
 }
 
-/// Final output stage: apply brightness to every LED, then apply POWER_SUM_LIMIT.
-/// 출력 직전 단일 단계: 모든 LED에 밝기 적용 후 전류 상한(POWER_SUM_LIMIT) 적용.
-fn apply_brightness_and_limit(colors: &[Rgb; NUM_LEDS], val: u8) -> [Rgb; NUM_LEDS] {
+/// Minimum brightness for Caps Lock indicator keys (KC_CAPS and Hangul/Eng; mid-range of 0..=255)
+/// 캡스락 표시 키(KC_CAPS·한/영) 최소 밝기(0~255 중간값)
+const CAPS_MIN_VAL: u8 = 128;
+
+/// Final output stage: apply brightness to every LED (min CAPS_MIN_VAL for Caps Lock indicator keys), then apply POWER_SUM_LIMIT.
+/// 출력 직전 단일 단계: 모든 LED에 밝기 적용(캡스락 표시 키는 최소 CAPS_MIN_VAL) 후 전류 상한(POWER_SUM_LIMIT) 적용.
+fn apply_brightness_and_limit(colors: &[Rgb; NUM_LEDS], val: u8, caps_mask: u32) -> [Rgb; NUM_LEDS] {
     let mut limited = *colors;
-    for c in limited.iter_mut() {
-        *c = scale_rgb(*c, val);
+    let caps_val = val.max(CAPS_MIN_VAL);
+    for (i, c) in limited.iter_mut().enumerate() {
+        let v = if caps_mask & (1 << i) != 0 { caps_val } else { val };
+        *c = scale_rgb(*c, v);
     }
     let sum: u32 = limited.iter().map(|c| c.0 as u32 + c.1 as u32 + c.2 as u32).sum();
     if sum > POWER_SUM_LIMIT {
@@ -610,13 +624,14 @@ fn resolve_highlight_state(layer: u8, hangul_down: bool, mods: ModState, mode: u
 fn decode_split_frame(
     v: u8,
     settings: &mut Settings,
+    mac_mode: &mut bool,
     pending_mask: &mut u32,
     highlight: &mut Highlight,
     hangul_mask: &mut u32,
     caps_mask: &mut u32,
 ) {
     match v {
-        0x80..=0xFF => settings.apply_frame(v),
+        0x80..=0xFF => settings.apply_frame(v, mac_mode),
         0x70..=0x7F => {
             let state = v & 0x0F;
             if state == HL_HANGUL_MASK {
@@ -750,6 +765,103 @@ struct Engine {
     last: [Rgb; NUM_LEDS],
 }
 
+/// Pure per-frame color composition before brightness and current limiting (shared with host tests).
+/// When `bootloader_off` is true, ignores highlights, Caps Lock, and entry keys and returns all (0,0,0).
+/// 한 프레임의 최종 색 계산(밝기·전류 상한 적용 전 순수 함수, 호스트 시험 공용).
+/// `bootloader_off == true`이면 강조·Caps·진입 키를 모두 무시하고 전부 (0,0,0)을 돌려준다.
+fn compute_render_frame(
+    effect_out: [Rgb; NUM_LEDS],
+    s: &Settings,
+    hl: Highlight,
+    hangul_mask: u32,
+    caps_mask: u32,
+    entry: &Overlay,
+    linked: bool,
+    bootloader_off: bool,
+) -> ([Rgb; NUM_LEDS], u8, u32) {
+    if bootloader_off {
+        return ([(0, 0, 0); NUM_LEDS], 255, 0);
+    }
+    if !linked {
+        return ([OFF_LINK; NUM_LEDS], 255, 0);
+    }
+    if !s.enabled {
+        return ([(0, 0, 0); NUM_LEDS], 255, 0);
+    }
+    let mut out = effect_out;
+    let hl_active = s.layer_indicator && hl.state != HL_NONE;
+    if hl_active {
+        let on = highlight_rgb(hl.state);
+        for (i, c) in out.iter_mut().enumerate() {
+            *c = if hl.mask & (1 << i) != 0 { on } else { (0, 0, 0) };
+        }
+    }
+    // 진입 키: 상태 강조보다 우선, 한/영·Caps 보다 먼저 그려 그쪽이 이기게 한다
+    for (c, e) in out.iter_mut().zip(entry.iter()) {
+        if let Some(rgb) = *e {
+            *c = rgb;
+        }
+    }
+    for (i, c) in out.iter_mut().enumerate() {
+        if hangul_mask & (1 << i) != 0 && !(hl_active && (hl.mask & (1 << i) != 0)) {
+            *c = HANGUL_IDLE_RGB;
+        }
+        if caps_mask & (1 << i) != 0 {
+            *c = CAPS_ON_RGB;
+        }
+    }
+    (out, s.val, caps_mask)
+}
+
+/// Phase-based stateless effect calculation (shared with host tests).
+/// When `mac_mode` is true (default layer 0), CycleLeftRight flows right-to-left (`x + phase`); otherwise left-to-right (`x - phase`).
+/// 위상(phase) 기반 무상태 효과 계산(호스트 시험 공용).
+/// `mac_mode == true`(기본 레이어 0)이면 CycleLeftRight가 우→좌(`x + phase`), 아니면 좌→우(`x - phase`).
+fn effect_stateless(
+    mode: Mode,
+    map: &[LedPos; NUM_LEDS],
+    hue: u8,
+    sat: u8,
+    phase: u8,
+    mac_mode: bool,
+) -> Option<[Rgb; NUM_LEDS]> {
+    let v: u8 = 255;
+    let mut out = [(0u8, 0u8, 0u8); NUM_LEDS];
+    match mode {
+        Mode::Solid => out = [hsv(hue, sat, v); NUM_LEDS],
+        Mode::Breathing => {
+            let b = tri(phase) as u32;
+            out = [hsv(hue, sat, (v as u32 * (b + 32) / 287) as u8); NUM_LEDS];
+        }
+        Mode::CycleAll => out = [hsv(hue.wrapping_add(phase), sat.max(128), v); NUM_LEDS],
+        Mode::CycleLeftRight => {
+            for (i, p) in map.iter().enumerate() {
+                let h = if mac_mode {
+                    hue.wrapping_add(p.x).wrapping_add(phase)
+                } else {
+                    hue.wrapping_add(p.x).wrapping_sub(phase)
+                };
+                out[i] = hsv(h, sat.max(128), v);
+            }
+        }
+        Mode::CycleOutIn => {
+            for (i, p) in map.iter().enumerate() {
+                let dx = p.x as i32 - CENTER_X;
+                let dy = (p.y as i32 - CENTER_Y) * 2;
+                let d = isqrt((dx * dx + dy * dy) as u32) as u8;
+                out[i] = hsv(hue.wrapping_add(d.wrapping_mul(2)).wrapping_add(phase), sat.max(128), v);
+            }
+        }
+        Mode::RainbowStatic => {
+            for (i, p) in map.iter().enumerate() {
+                out[i] = hsv(hue.wrapping_add(p.x), sat.max(128), v);
+            }
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
 impl Engine {
     fn new(pio1: Peri<'static, PIO1>, pin: Peri<'static, PIN_10>, map: &'static [LedPos; NUM_LEDS]) -> Self {
         let now = Instant::now();
@@ -794,11 +906,11 @@ impl Engine {
 
     fn fill(&mut self, c: Rgb) {
         let colors = [c; NUM_LEDS];
-        self.show(&colors, 255);
+        self.show(&colors, 255, 0);
     }
 
-    fn show(&mut self, colors: &[Rgb; NUM_LEDS], val: u8) {
-        let limited = apply_brightness_and_limit(colors, val);
+    fn show(&mut self, colors: &[Rgb; NUM_LEDS], val: u8, caps_mask: u32) {
+        let limited = apply_brightness_and_limit(colors, val, caps_mask);
         if limited != self.last {
             self.last = limited;
             self.leds.write(&limited);
@@ -806,43 +918,30 @@ impl Engine {
     }
 
     /// 한 프레임 그리기
-    fn render(&mut self, s: &Settings, hl: Highlight, hangul_mask: u32, caps_mask: u32, entry: &Overlay, linked: bool) {
-        if !linked {
-            self.fill(OFF_LINK);
-            return;
-        }
-        if !s.enabled {
-            self.fill((0, 0, 0));
-            return;
-        }
-        let mut out = self.effect(s);
-        let hl_active = s.layer_indicator && hl.state != HL_NONE;
-        if hl_active {
-            let on = highlight_rgb(hl.state);
-            for (i, c) in out.iter_mut().enumerate() {
-                *c = if hl.mask & (1 << i) != 0 { on } else { (0, 0, 0) };
-            }
-        }
-        // 진입 키: 상태 강조보다 우선, 한/영·Caps 보다 먼저 그려 그쪽이 이기게 한다
-        for (c, e) in out.iter_mut().zip(entry.iter()) {
-            if let Some(rgb) = *e {
-                *c = rgb;
-            }
-        }
-        for (i, c) in out.iter_mut().enumerate() {
-            if hangul_mask & (1 << i) != 0 && !(hl_active && (hl.mask & (1 << i) != 0)) {
-                *c = HANGUL_IDLE_RGB;
-            }
-            if caps_mask & (1 << i) != 0 {
-                *c = CAPS_ON_RGB;
-            }
-        }
-        self.show(&out, s.val);
+    fn render(
+        &mut self,
+        s: &Settings,
+        hl: Highlight,
+        hangul_mask: u32,
+        caps_mask: u32,
+        entry: &Overlay,
+        linked: bool,
+        mac_mode: bool,
+        bootloader_off: bool,
+    ) {
+        let base = if bootloader_off || !linked || !s.enabled {
+            [(0, 0, 0); NUM_LEDS]
+        } else {
+            self.effect(s, mac_mode)
+        };
+        let (out, val, cm) =
+            compute_render_frame(base, s, hl, hangul_mask, caps_mask, entry, linked, bootloader_off);
+        self.show(&out, val, cm);
     }
 
     /// One frame of the current effect at full brightness 255 (brightness is applied once in show())
     /// 현재 효과의 한 프레임(최대 밝기 255 기준, 밝기는 show()에서 단일 단계로 적용)
-    fn effect(&mut self, s: &Settings) -> [Rgb; NUM_LEDS] {
+    fn effect(&mut self, s: &Settings, mac_mode: bool) -> [Rgb; NUM_LEDS] {
         let v: u8 = 255;
         let now = Instant::now();
         let t_ms = now.duration_since(self.start).as_millis() as u32;
@@ -851,33 +950,14 @@ impl Engine {
         let phase = ((t_ms * speed) / 64) as u8; // speed 7(배율 8)에서 약 2초 한 바퀴
         let sat = s.sat8();
         let hue = s.hue;
+        let mode = Mode::from_u8(s.mode);
+        if let Some(out) = effect_stateless(mode, self.map, hue, sat, phase, mac_mode) {
+            return out;
+        }
         let mut out = [(0u8, 0u8, 0u8); NUM_LEDS];
 
-        match Mode::from_u8(s.mode) {
-            Mode::Solid => out = [hsv(hue, sat, v); NUM_LEDS],
-            Mode::Breathing => {
-                let b = tri(phase) as u32;
-                out = [hsv(hue, sat, (v as u32 * (b + 32) / 287) as u8); NUM_LEDS];
-            }
-            Mode::CycleAll => out = [hsv(hue.wrapping_add(phase), sat.max(128), v); NUM_LEDS],
-            Mode::CycleLeftRight => {
-                for (i, p) in self.map.iter().enumerate() {
-                    out[i] = hsv(hue.wrapping_add(p.x).wrapping_sub(phase), sat.max(128), v);
-                }
-            }
-            Mode::CycleOutIn => {
-                for (i, p) in self.map.iter().enumerate() {
-                    let dx = p.x as i32 - CENTER_X;
-                    let dy = (p.y as i32 - CENTER_Y) * 2;
-                    let d = isqrt((dx * dx + dy * dy) as u32) as u8;
-                    out[i] = hsv(hue.wrapping_add(d.wrapping_mul(2)).wrapping_add(phase), sat.max(128), v);
-                }
-            }
-            Mode::RainbowStatic => {
-                for (i, p) in self.map.iter().enumerate() {
-                    out[i] = hsv(hue.wrapping_add(p.x), sat.max(128), v);
-                }
-            }
+        match mode {
+            Mode::Solid | Mode::Breathing | Mode::CycleAll | Mode::CycleLeftRight | Mode::CycleOutIn | Mode::RainbowStatic => {}
             Mode::ReactiveSimple => {
                 // 평소엔 기본색을 은은하게, 누른 키는 반대 색상으로 켜졌다가 기본색으로 돌아옴
                 let fade_ms = 2000 / speed + 150;
@@ -1000,12 +1080,16 @@ pub struct CentralRgb<'a> {
     hangul_down: bool,
     /// 단어 지우기 키(ENTRY_WDEL) 눌림 상태
     wdel_down: bool,
+    /// macOS mode (default layer 0) — controls CycleLeftRight direction and peripheral sync
+    /// 맥 모드(기본 레이어 0) 여부 — CycleLeftRight 방향 전환 및 오른쪽 동기화용
+    mac_mode: bool,
 }
 
 impl<'a> CentralRgb<'a> {
     pub fn new(pio1: Peri<'static, PIO1>, pin: Peri<'static, PIN_10>, keymap: &'a KeyMap<'a>) -> Self {
         let mut engine = Engine::new(pio1, pin, &LEFT_LEDS);
         let settings = Settings::DEFAULT;
+        let mac_mode = keymap.default_layer() == 0;
         engine.fill((0, 0, 0));
         Self {
             engine,
@@ -1028,6 +1112,7 @@ impl<'a> CentralRgb<'a> {
             dark: true,
             hangul_down: false,
             wdel_down: false,
+            mac_mode,
         }
     }
 
@@ -1041,7 +1126,7 @@ impl<'a> CentralRgb<'a> {
     }
 
     fn send_settings(&self) {
-        for f in self.shown().frames() {
+        for f in self.shown().frames(self.mac_mode) {
             publish_event(LayerChangeEvent(f));
         }
     }
@@ -1120,14 +1205,14 @@ impl<'a> CentralRgb<'a> {
             if is_hangul_key(la) {
                 left_hangul |= 1 << i;
             }
-            if self.caps_lock && is_caps_key(la) {
+            if self.caps_lock && (is_caps_key(la) || is_hangul_key(la)) {
                 left_caps |= 1 << i;
             }
             let ra = self.resolve(layer, RIGHT_LEDS[i].row + 4, RIGHT_LEDS[i].col);
             if is_hangul_key(ra) {
                 right_hangul |= 1 << i;
             }
-            if self.caps_lock && is_caps_key(ra) {
+            if self.caps_lock && (is_caps_key(ra) || is_hangul_key(ra)) {
                 right_caps |= 1 << i;
             }
         }
@@ -1257,6 +1342,12 @@ impl<'a> CentralRgb<'a> {
     }
 
     async fn poll(&mut self) {
+        if rmk::boot::is_led_off_for_bootloader() {
+            let s = self.shown();
+            self.engine
+                .render(&s, Highlight::NONE, 0, 0, &NO_OVERLAY, true, self.mac_mode, true);
+            return;
+        }
         if !self.loaded {
             self.loaded = true;
             if let Some(data) = rmk::storage::read_user_data(STORAGE_SLOT).await
@@ -1264,13 +1355,16 @@ impl<'a> CentralRgb<'a> {
             {
                 self.settings = s;
             }
+            self.mac_mode = self.keymap.default_layer() == 0;
             self.send_settings();
         }
         // 상태 변경 이벤트는 부팅 직후 구독 전에 지나갈 수 있어 매번 현재 상태를 읽는다
         let host = rmk::host::CUSTOM_VALUE.load(Ordering::Relaxed);
         let dark = is_dark(matches!(rmk::host::usb_state(), UsbState::Configured), host);
-        if dark != self.dark {
+        let mac_mode = self.keymap.default_layer() == 0;
+        if dark != self.dark || mac_mode != self.mac_mode {
             self.dark = dark;
+            self.mac_mode = mac_mode;
             self.send_settings();
         }
         let (left, right, left_hangul, right_hangul, left_caps, right_caps, left_entry) = self.compute();
@@ -1309,7 +1403,8 @@ impl<'a> CentralRgb<'a> {
             let _ = rmk::storage::store_user_data(STORAGE_SLOT, &self.settings.to_bytes()).await;
         }
         let s = self.shown();
-        self.engine.render(&s, left, left_hangul, left_caps, &left_entry, true);
+        self.engine
+            .render(&s, left, left_hangul, left_caps, &left_entry, true, self.mac_mode, false);
     }
 }
 
@@ -1320,6 +1415,9 @@ impl<'a> CentralRgb<'a> {
 pub struct PeripheralRgb {
     engine: Engine,
     settings: Settings,
+    /// macOS mode (default layer 0) received from central
+    /// 왼쪽에서 수신한 맥 모드(기본 레이어 0) 여부
+    mac_mode: bool,
     highlight: Highlight,
     /// 오른쪽 한/영 키 위치 마스크
     hangul_mask: u32,
@@ -1363,6 +1461,7 @@ impl PeripheralRgb {
         Self {
             engine,
             settings: Settings::DEFAULT,
+            mac_mode: false,
             highlight: Highlight::NONE,
             hangul_mask: 0,
             caps_mask: 0,
@@ -1439,6 +1538,7 @@ impl PeripheralRgb {
         decode_split_frame(
             event.0,
             &mut self.settings,
+            &mut self.mac_mode,
             &mut self.pending_mask,
             &mut self.highlight,
             &mut self.hangul_mask,
@@ -1493,6 +1593,15 @@ impl PeripheralRgb {
         let linked = self.last_seen.is_some_and(|t| t.elapsed() < LINK_TIMEOUT);
         let s = self.settings;
         let hl = self.highlight;
-        self.engine.render(&s, hl, self.hangul_mask, self.caps_mask, &NO_OVERLAY, linked);
+        self.engine.render(
+            &s,
+            hl,
+            self.hangul_mask,
+            self.caps_mask,
+            &NO_OVERLAY,
+            linked,
+            self.mac_mode,
+            false,
+        );
     }
 }

@@ -65,7 +65,9 @@ Hold for the modifier, tap for the character.
 - Drives 23 WS2812 LEDs per half (`GP10`, `PIO1`) directly in `src/rgb_status.rs` (10 built-in effects).
 - When layers 2–6, Han/Eng hold, or modifiers (Cmd/Win/Ctrl/Alt/Shift) are active, only relevant keys are lit in their status color while others turn off.
 - When two or more modifiers are held, only keys shared by every held modifier's highlight list light up in lime green. Enter is included in the Ctrl, Cmd, Shift, and Alt highlights (not Win).
-- The Han/Eng key stays dim grey when idle and white while held; the Caps Lock key lights white while host Caps Lock is active. Lighting turns off automatically when USB is suspended.
+- The Han/Eng key stays dim grey when idle and white while held. While host Caps Lock is active, both `KC_CAPS` and the Han/Eng key light bright white with a minimum brightness floor of `128` so Caps Lock stays visible even at the lowest brightness setting (still off when lighting is disabled or USB is suspended).
+- The default rainbow flow effect (`Cycle Left/Right`) flows left-to-right in Windows/Linux mode and right-to-left in macOS mode (synced to the peripheral half).
+- Entering the bootloader (Layer 5 `Bootloader` key, VIA command, etc.) turns off all central LEDs before jumping so bootloader entry is visually clear.
 - Brightness uses an 8-bit `0–255` range applied in a single final stage to both effects and status highlights. Brightness keys (`User7`/`User8`) adjust in ~25% proportional steps down to a minimum of `1` (use the RGB toggle `User0` to turn lighting off).
 - Current limiting computes the per-half R+G+B sum cap as `(USB_BUDGET_MA - NON_LED_MA) * LED_MARGIN_PCT / 100 / 2 * 255 / MA_PER_CH255` and scales the entire frame down uniformly when exceeded.
 - Uses RMK's `fast` (eager) debouncer at `28 ms`.
@@ -168,6 +170,14 @@ cargo install flip-link elf2uf2-rs
 ## Known Limitations
 
 - The keyboard cannot read macOS's actual input source state. If the internal state drifts out of sync, double-tap the Han/Eng key to re-sync to Korean.
+
+## Changelog
+
+### v0.1.2-beta
+- Light the Han/Eng key bright white alongside `KC_CAPS` while host Caps Lock is active, with a minimum brightness floor of `128`.
+- Reverse rainbow flow (`Cycle Left/Right`) to right-to-left in macOS mode (Layer 0); Windows/Linux mode keeps left-to-right.
+- Turn off all central LEDs before jumping to the UF2 bootloader.
+- Fix a rare stuck-modifier bug in RMK (double layer-cache pop on the same event and missing `ModifierEvent` when replacing/removing a modifier at the same key position).
 
 ## License
 

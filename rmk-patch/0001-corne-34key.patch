@@ -13,6 +13,119 @@ index c7b21236..6333fbd6 100644
  default = ["defmt", "storage", "vial", "host_lock", "watchdog"]
  
  ## Enable hardware watchdog support
+diff --git a/rmk/src/boot.rs b/rmk/src/boot.rs
+index 717f86ed..464cfbaa 100644
+--- a/rmk/src/boot.rs
++++ b/rmk/src/boot.rs
+@@ -1,3 +1,41 @@
++use core::sync::atomic::{AtomicBool, Ordering};
++
++use embassy_time::{Duration, Timer};
++
++/// Signal asking the RGB task to turn off all LEDs before entering the bootloader.
++/// 부트로더 진입 직전 RGB 태스크가 LED를 모두 끄도록 알리는 신호.
++static BOOTLOADER_LED_OFF: AtomicBool = AtomicBool::new(false);
++
++/// Margin for the RGB task (poll_interval 16 ms) to flush an all-zero frame.
++/// RGB 태스크(poll_interval 16ms)가 전부 0 프레임을 내보낼 여유 시간.
++pub const BOOTLOADER_LED_OFF_DELAY: Duration = Duration::from_millis(50);
++
++/// Raise the LED-off signal before entering the bootloader.
++/// 부트로더 진입 전 LED 소등 신호를 세운다.
++pub fn request_led_off_for_bootloader() {
++    BOOTLOADER_LED_OFF.store(true, Ordering::Release);
++}
++
++/// Check whether the bootloader LED-off signal has been raised.
++/// 부트로더 진입 전 LED 소등 신호가 서 있는지 확인한다.
++pub fn is_led_off_for_bootloader() -> bool {
++    BOOTLOADER_LED_OFF.load(Ordering::Acquire)
++}
++
++/// Raise the LED-off signal, wait for the RGB task to write an all-zero frame, then invoke `jump`.
++/// LED 소등 신호를 세우고 RGB 태스크가 0 프레임을 쓸 시간을 준 뒤 `jump`를 호출한다.
++pub async fn jump_to_bootloader_after_led_off_with<F: FnOnce()>(jump: F) {
++    request_led_off_for_bootloader();
++    Timer::after(BOOTLOADER_LED_OFF_DELAY).await;
++    jump();
++}
++
++/// Enter the bootloader in sequence: LED-off signal -> wait -> jump (for async callers).
++/// LED 소등 신호 → 대기 → 부트로더 점프 순서로 진입한다(async 호출부용).
++pub async fn jump_to_bootloader_after_led_off() {
++    jump_to_bootloader_after_led_off_with(jump_to_bootloader).await;
++}
++
+ pub fn jump_to_bootloader() {
+     #[cfg(feature = "adafruit_bl")]
+     // Reference: https://github.com/adafruit/Adafruit_nRF52_Bootloader/blob/d6b28e66053eea467166f44875e3c7ec741cb471/src/main.c#L107
+@@ -49,3 +87,66 @@ pub(crate) fn reboot_keyboard() {
+     #[cfg(feature = "_esp_ble")]
+     esp_hal::system::software_reset();
+ }
++
++#[cfg(test)]
++mod tests {
++    use core::cell::Cell;
++    use core::future::Future;
++    use core::pin::pin;
++    use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
++
++    use embassy_time::{Duration, Instant, MockDriver};
++
++    use super::*;
++
++    fn noop_waker() -> Waker {
++        const VTABLE: RawWakerVTable = RawWakerVTable::new(|p| RawWaker::new(p, &VTABLE), |_| {}, |_| {}, |_| {});
++        unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) }
++    }
++
++    #[test]
++    fn bootloader_led_off_signals_then_waits_then_jumps() {
++        assert!(
++            std::env::var_os("NEXTEST").is_some(),
++            "run with NEXTEST=1 for MockDriver isolation"
++        );
++        MockDriver::get().reset();
++        BOOTLOADER_LED_OFF.store(false, Ordering::SeqCst);
++
++        let start = Instant::now();
++        let jumped = Cell::new(false);
++        let signal_seen_at_jump = Cell::new(false);
++        let elapsed_at_jump = Cell::new(Duration::from_millis(0));
++
++        let mut fut = pin!(jump_to_bootloader_after_led_off_with(|| {
++            signal_seen_at_jump.set(is_led_off_for_bootloader());
++            elapsed_at_jump.set(Instant::now().duration_since(start));
++            jumped.set(true);
++        }));
++
++        let waker = noop_waker();
++        let mut cx = Context::from_waker(&waker);
++
++        // Before polling: signal unset, not jumped / 폴링 전: 신호 미설정, 점프 안 됨
++        assert!(!is_led_off_for_bootloader());
++        assert!(!jumped.get());
++
++        // First poll (t=0): signal raised immediately, waiting before jump / 첫 폴링(t=0): 신호 즉시 설정, 대기 중
++        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
++        assert!(is_led_off_for_bootloader());
++        assert!(!jumped.get());
++
++        // Before delay elapses (49 ms): still pending / 대기 시간 미만(49ms): 여전히 대기 중
++        MockDriver::get().advance(Duration::from_millis(49));
++        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
++        assert!(is_led_off_for_bootloader());
++        assert!(!jumped.get());
++
++        // Delay elapsed (50 ms): jump runs with signal set and >= 50 ms elapsed / 대기 완료(50ms): 신호 유지 상태로 점프
++        MockDriver::get().advance(Duration::from_millis(1));
++        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(())));
++        assert!(jumped.get());
++        assert!(signal_seen_at_jump.get());
++        assert!(elapsed_at_jump.get() >= BOOTLOADER_LED_OFF_DELAY);
++    }
++}
 diff --git a/rmk/src/host/mod.rs b/rmk/src/host/mod.rs
 index 568cbc5a..f3dc52bc 100644
 --- a/rmk/src/host/mod.rs
@@ -48,8 +161,21 @@ index 568cbc5a..f3dc52bc 100644
  /// The active host-protocol service. Resolves to [`via::VialService`]
  /// under the `vial` feature and [`rynk::RynkService`] under `rynk` (the
  /// two are mutually exclusive).
+diff --git a/rmk/src/host/rynk/handlers/system.rs b/rmk/src/host/rynk/handlers/system.rs
+index 2ac280f1..0fa7c20e 100644
+--- a/rmk/src/host/rynk/handlers/system.rs
++++ b/rmk/src/host/rynk/handlers/system.rs
+@@ -89,7 +89,7 @@ impl Handle<Reboot> for RynkService<'_> {
+ impl Handle<BootloaderJump> for RynkService<'_> {
+     async fn handle(&self, _: ()) -> Result<(), RynkError> {
+         // Fire-and-forget, same reasoning as `Reboot`.
+-        crate::boot::jump_to_bootloader();
++        crate::boot::jump_to_bootloader_after_led_off().await;
+         Ok(())
+     }
+ }
 diff --git a/rmk/src/host/via/mod.rs b/rmk/src/host/via/mod.rs
-index 3eb17d6d..a5a7d9b4 100644
+index 3eb17d6d..6709542b 100644
 --- a/rmk/src/host/via/mod.rs
 +++ b/rmk/src/host/via/mod.rs
 @@ -126,12 +126,40 @@ impl<'a> VialService<'a> {
@@ -97,6 +223,15 @@ index 3eb17d6d..a5a7d9b4 100644
              }
              ViaCommand::CustomSave => {
                  // backlight/rgblight/rgb matrix/led matrix/audio settings here
+@@ -144,7 +172,7 @@ impl<'a> VialService<'a> {
+             }
+             ViaCommand::BootloaderJump => {
+                 warn!("Bootloader jumping");
+-                boot::jump_to_bootloader();
++                boot::jump_to_bootloader_after_led_off().await;
+             }
+             ViaCommand::DynamicKeymapMacroGetCount => {
+                 report.input_data[1] = 32;
 diff --git a/rmk/src/input_device/rotary_encoder.rs b/rmk/src/input_device/rotary_encoder.rs
 index c0215d00..efcfe04a 100644
 --- a/rmk/src/input_device/rotary_encoder.rs
@@ -113,7 +248,7 @@ index c0215d00..efcfe04a 100644
          }
      }
 diff --git a/rmk/src/keyboard.rs b/rmk/src/keyboard.rs
-index 2e4427b4..0d8ace7f 100644
+index 2e4427b4..e352e885 100644
 --- a/rmk/src/keyboard.rs
 +++ b/rmk/src/keyboard.rs
 @@ -4,7 +4,7 @@ use embassy_futures::yield_now;
@@ -461,16 +596,17 @@ index 2e4427b4..0d8ace7f 100644
 +                }
 +            }
 +            self.mac_hg.current_event_time = event_time;
-+            self.dispatch_key_event(event, event_time).await;
++            self.dispatch_key_event(&key_action, event, event_time).await;
 +            return;
 +        }
 +
-+        self.dispatch_key_event(event, event_time).await;
++        let key_action = self.keymap.get_action_with_layer_cache(event);
++        self.dispatch_key_event(&key_action, event, event_time).await;
 +    }
 +
-+    async fn dispatch_key_event(&mut self, event: KeyboardEvent, event_time: Instant) {
++    async fn dispatch_key_event(&mut self, key_action: &KeyAction, event: KeyboardEvent, event_time: Instant) {
          // Process key
-         let key_action = &self.keymap.get_action_with_layer_cache(event);
+-        let key_action = &self.keymap.get_action_with_layer_cache(event);
 +        self.track_hangul_hold(key_action, event);
  
          if !self.combo_on || self.process_combo(key_action, event, event_time).await {
@@ -500,6 +636,15 @@ index 2e4427b4..0d8ace7f 100644
              }
              Action::Modifier(modifiers) => {
                  if event.pressed {
+@@ -1498,7 +1807,7 @@ impl<'a> Keyboard<'a> {
+             KeyboardAction::Bootloader => {
+                 // When releasing the key, process the boot action
+                 if !event.pressed {
+-                    boot::jump_to_bootloader();
++                    boot::jump_to_bootloader_after_led_off().await;
+                 }
+             }
+             KeyboardAction::Reboot => {
 @@ -1612,6 +1921,58 @@ impl<'a> Keyboard<'a> {
  
      /// Process mouse key action with acceleration support.
@@ -729,8 +874,8 @@ index 2e4427b4..0d8ace7f 100644
 +            let Some((ev, ev_time)) = self.mac_hg.key_queue.pop_front() else {
 +                break;
 +            };
++            let key_action = self.keymap.get_action_with_layer_cache(ev);
 +            if self.keymap.get_default_layer() == 0 {
-+                let key_action = self.keymap.get_action_with_layer_cache(ev);
 +                let is_hangul = matches!(key_action, KeyAction::Single(Action::User(HANGUL_USER_ID)));
 +                if ev.pressed
 +                    && !is_hangul
@@ -749,7 +894,7 @@ index 2e4427b4..0d8ace7f 100644
 +                }
 +            }
 +            self.mac_hg.current_event_time = ev_time;
-+            self.dispatch_key_event(ev, now).await;
++            self.dispatch_key_event(&key_action, ev, now).await;
 +        }
 +        self.mac_hg.replaying = false;
 +    }
@@ -953,6 +1098,369 @@ index 2e4427b4..0d8ace7f 100644
      /// Run the gesture of a User key held for the full 5s; ids without one do nothing.
      /// Getting here means no key event arrived meanwhile, because any event cancels
      /// the hold.
+@@ -1908,12 +2649,14 @@ impl<'a> Keyboard<'a> {
+         if key == HidKeyCode::No && mods.into_bits() == 0 {
+             return;
+         }
++        let prev_mods = self.held_modifiers();
+         let key = RegisteredKey::new(event.pos, key, mods);
+         // A press repeated without a release (a lost release, or a macro pressing a
+         // key twice) replaces the old entry.
+         self.registered.retain(|k| !k.matches(&key));
+         // The boot report has six keycode slots.
+         let keys = self.registered.iter().filter(|k| k.keycode != HidKeyCode::No).count();
++        let mut mod_pushed = false;
+         if (key.keycode != HidKeyCode::No && keys >= 6) || self.registered.is_full() {
+             warn!("Keyboard report full, dropped {:?}", key.keycode);
+         } else {
+@@ -1925,21 +2668,23 @@ impl<'a> Keyboard<'a> {
+             if key.keycode == HidKeyCode::No {
+                 // A modifier pressed after a fork fired is not suppressed by it.
+                 self.fork_keep_mask |= key.mods;
+-                publish_event(ModifierEvent {
+-                    modifier: self.held_modifiers(),
+-                });
++                mod_pushed = true;
+             }
+         }
++        let cur_mods = self.held_modifiers();
++        if mod_pushed || cur_mods != prev_mods {
++            publish_event(ModifierEvent { modifier: cur_mods });
++        }
+     }
+ 
+     /// Unregister a released key.
+     fn unregister_key(&mut self, key: HidKeyCode, mods: ModifierCombination, event: KeyboardEvent) {
++        let prev_mods = self.held_modifiers();
+         let key = RegisteredKey::new(event.pos, key, mods);
+         self.registered.retain(|k| !k.matches(&key));
+-        if key.keycode == HidKeyCode::No {
+-            publish_event(ModifierEvent {
+-                modifier: self.held_modifiers(),
+-            });
++        let cur_mods = self.held_modifiers();
++        if key.keycode == HidKeyCode::No || cur_mods != prev_mods {
++            publish_event(ModifierEvent { modifier: cur_mods });
+         }
+     }
+ 
+@@ -2572,4 +3317,316 @@ mod test {
+ 
+         block_on(main);
+     }
++
++    async fn drain_modifier_events(
++        sub: &mut <ModifierEvent as SubscribableEvent>::Subscriber,
++        last: &mut ModifierCombination,
++    ) {
++        use crate::event::EventSubscriber;
++        use embassy_futures::select::{Either, select};
++        while let Either::First(ev) = select(sub.next_event(), core::future::ready(())).await {
++            *last = ev.modifier;
++        }
++    }
++
++    fn drain_usb_reports(last_kbd_report: &mut Option<KeyboardReport>) {
++        while let Ok(report) = crate::channel::USB_REPORT_CHANNEL.try_receive() {
++            if let Report::KeyboardReport(kr) = report {
++                *last_kbd_report = Some(kr);
++            }
++        }
++    }
++
++    #[test]
++    fn test_register_unregister_replaces_modifier_publishes_event() {
++        let main = async {
++            let mut keyboard = create_test_keyboard();
++            let mut mod_sub = ModifierEvent::subscriber();
++            let mut last_mod = ModifierCombination::new();
++            drain_modifier_events(&mut mod_sub, &mut last_mod).await;
++
++            // (1) register_key(No, LShift, P) then register_key(F, P)
++            let p_press = KeyboardEvent::key(2, 4, true);
++            let p_release = KeyboardEvent::key(2, 4, false);
++            let lshift = ModifierCombination::new().with_left_shift(true);
++
++            keyboard.register_key(HidKeyCode::No, lshift, p_press);
++            drain_modifier_events(&mut mod_sub, &mut last_mod).await;
++            assert_eq!(keyboard.held_modifiers(), lshift);
++            assert_eq!(last_mod, lshift);
++
++            keyboard.register_key(HidKeyCode::F, ModifierCombination::new(), p_press);
++            drain_modifier_events(&mut mod_sub, &mut last_mod).await;
++            assert_eq!(
++                keyboard.held_modifiers(),
++                ModifierCombination::new(),
++                "held_modifiers must be 0 after normal key replaces modifier at same position"
++            );
++            assert_eq!(
++                last_mod,
++                ModifierCombination::new(),
++                "last ModifierEvent must clear shift after register_key replaces modifier"
++            );
++
++            // Clean up F at P
++            keyboard.unregister_key(HidKeyCode::F, ModifierCombination::new(), p_release);
++            drain_modifier_events(&mut mod_sub, &mut last_mod).await;
++
++            // (2) register_key(No, LShift, P) then unregister_key(F, P)
++            keyboard.register_key(HidKeyCode::No, lshift, p_press);
++            drain_modifier_events(&mut mod_sub, &mut last_mod).await;
++            assert_eq!(keyboard.held_modifiers(), lshift);
++            assert_eq!(last_mod, lshift);
++
++            keyboard.unregister_key(HidKeyCode::F, ModifierCombination::new(), p_release);
++            drain_modifier_events(&mut mod_sub, &mut last_mod).await;
++            assert_eq!(
++                keyboard.held_modifiers(),
++                ModifierCombination::new(),
++                "held_modifiers must be 0 after unregister_key removes modifier at same position"
++            );
++            assert_eq!(
++                last_mod,
++                ModifierCombination::new(),
++                "last ModifierEvent must clear shift after unregister_key removes modifier"
++            );
++        };
++
++        block_on(main);
++    }
++
++    #[test]
++    fn test_osl_layer_shift_release_and_tap_clears_report_and_modifier_event() {
++        let main = async {
++            crate::state::set_usb_state(rmk_types::connection::UsbState::Configured);
++            crate::channel::USB_REPORT_CHANNEL.clear();
++
++            let mut layers = [[[KeyAction::No; 4]; 2]; 5];
++            // Layer 0: (0,0) = OSL(3), (0,1) = LT(4, Space)
++            layers[0][0][0] = KeyAction::Single(Action::OneShotLayer(3));
++            layers[0][0][1] = KeyAction::TapHold(
++                Action::Key(KeyCode::Hid(HidKeyCode::Space)),
++                Action::LayerOn(4),
++                Default::default(),
++            );
++            // Layer 3: (0,1) = LShift
++            layers[3][0][1] = KeyAction::Single(Action::Key(KeyCode::Hid(HidKeyCode::LShift)));
++
++            let behavior_config: &'static mut BehaviorConfig = Box::leak(Box::new(BehaviorConfig::default()));
++            let per_key_config: &'static PositionalConfig<2, 4> = Box::leak(Box::new(PositionalConfig::default()));
++            let data = Box::leak(Box::new(crate::keymap::KeymapData::new(layers)));
++            let keymap = KeyMap::new(data, behavior_config, per_key_config).await;
++            let keymap_ref = Box::leak(Box::new(keymap));
++            let mut keyboard = Keyboard::new(keymap_ref);
++
++            let mut mod_sub = ModifierEvent::subscriber();
++            let mut last_mod = ModifierCombination::new();
++            let mut last_report: Option<KeyboardReport> = None;
++            drain_modifier_events(&mut mod_sub, &mut last_mod).await;
++            drain_usb_reports(&mut last_report);
++
++            // 1. Tap OSL(3) at (0,0)
++            keyboard.process_inner(KeyboardEvent::key(0, 0, true)).await;
++            embassy_time::MockDriver::get().advance(Duration::from_millis(20));
++            keyboard.process_inner(KeyboardEvent::key(0, 0, false)).await;
++            drain_modifier_events(&mut mod_sub, &mut last_mod).await;
++            drain_usb_reports(&mut last_report);
++
++            // 2. Press (0,1) -> resolves on layer 3 as LShift
++            keyboard.process_inner(KeyboardEvent::key(0, 1, true)).await;
++            drain_modifier_events(&mut mod_sub, &mut last_mod).await;
++            drain_usb_reports(&mut last_report);
++            assert!(
++                last_report.map_or(false, |r| (r.modifier & 0x02) != 0),
++                "Shift must be active in report while held, got {:?}",
++                last_report
++            );
++            assert!(last_mod.left_shift(), "ModifierEvent must have LShift while held");
++
++            // 3. Release (0,1) -> must release LShift from both report and ModifierEvent
++            embassy_time::MockDriver::get().advance(Duration::from_millis(30));
++            keyboard.process_inner(KeyboardEvent::key(0, 1, false)).await;
++            drain_modifier_events(&mut mod_sub, &mut last_mod).await;
++            drain_usb_reports(&mut last_report);
++            assert_eq!(
++                last_report.map(|r| r.modifier),
++                Some(0),
++                "Report modifier must be 0 after releasing layer-3 LShift, got {:?}",
++                last_report
++            );
++            assert_eq!(
++                keyboard.held_modifiers(),
++                ModifierCombination::new(),
++                "held_modifiers must be 0 after releasing layer-3 LShift"
++            );
++            assert_eq!(
++                last_mod,
++                ModifierCombination::new(),
++                "ModifierEvent must be 0 after releasing layer-3 LShift"
++            );
++
++            // 4. Tap same position (0,1) on layer 0 -> LT(4, Space) tap
++            embassy_time::MockDriver::get().advance(Duration::from_millis(40));
++            keyboard.process_inner(KeyboardEvent::key(0, 1, true)).await;
++            embassy_time::MockDriver::get().advance(Duration::from_millis(30));
++            keyboard.process_inner(KeyboardEvent::key(0, 1, false)).await;
++            drain_modifier_events(&mut mod_sub, &mut last_mod).await;
++            drain_usb_reports(&mut last_report);
++
++            assert_eq!(
++                last_report.map(|r| r.modifier),
++                Some(0),
++                "Report modifier must be 0 after tapping LT(4, Space), got {:?}",
++                last_report
++            );
++            assert_eq!(
++                keyboard.held_modifiers(),
++                ModifierCombination::new(),
++                "held_modifiers must be 0 after tapping LT(4, Space)"
++            );
++            assert_eq!(
++                last_mod,
++                ModifierCombination::new(),
++                "ModifierEvent must be 0 after tapping LT(4, Space)"
++            );
++        };
++
++        block_on(main);
++    }
++
++    #[test]
++    fn test_mac_hangul_homerow_rapid_sequence_clears_modifiers() {
++        let main = async {
++            crate::state::set_usb_state(rmk_types::connection::UsbState::Configured);
++            crate::channel::USB_REPORT_CHANNEL.clear();
++
++            let mut layers = [[[KeyAction::No; 4]; 2]; 2];
++            // Layer 0 (Mac default): (0,0) = Hangul, (0,1) = HRM F/LShift, (0,2) = HRM J/RShift
++            let hrm_profile = MorseProfile::new(Some(true), Some(MorseMode::PermissiveHold), None, None);
++            layers[0][0][0] = KeyAction::Single(Action::User(HANGUL_USER_ID));
++            layers[0][0][1] = KeyAction::TapHold(
++                Action::Key(KeyCode::Hid(HidKeyCode::F)),
++                Action::Key(KeyCode::Hid(HidKeyCode::LShift)),
++                0,
++            );
++            layers[0][0][2] = KeyAction::TapHold(
++                Action::Key(KeyCode::Hid(HidKeyCode::J)),
++                Action::Key(KeyCode::Hid(HidKeyCode::RShift)),
++                0,
++            );
++
++            let mut cfg = BehaviorConfig::default();
++            let _ = cfg.morse.profiles.push(hrm_profile);
++            let behavior_config: &'static mut BehaviorConfig = Box::leak(Box::new(cfg));
++            let per_key_config: &'static PositionalConfig<2, 4> = Box::leak(Box::new(PositionalConfig::default()));
++            let data = Box::leak(Box::new(crate::keymap::KeymapData::new(layers)));
++            let keymap = KeyMap::new(data, behavior_config, per_key_config).await;
++            let keymap_ref = Box::leak(Box::new(keymap));
++            let mut keyboard = Keyboard::new(keymap_ref);
++
++            let mut mod_sub = ModifierEvent::subscriber();
++            let mut last_mod = ModifierCombination::new();
++            let last_report = core::cell::RefCell::new(None::<KeyboardReport>);
++            drain_modifier_events(&mut mod_sub, &mut last_mod).await;
++
++            // Deterministic xorshift64 PRNG (fixed seed)
++            let mut seed: u64 = 0x2026_1206_cafe_babe;
++            let mut next_rand = || -> u64 {
++                seed ^= seed << 13;
++                seed ^= seed >> 7;
++                seed ^= seed << 17;
++                seed
++            };
++
++            let mut pressed = [false; 3]; // 0=Hangul, 1=F/LShift, 2=J/RShift
++
++            async fn advance_and_step(keyboard: &mut Keyboard<'static>, ms: u64) {
++                let target = Instant::now() + Duration::from_millis(ms);
++                while Instant::now() < target {
++                    let next_step = core::cmp::min(Instant::now() + Duration::from_millis(10), target);
++                    let delta = next_step.saturating_duration_since(Instant::now());
++                    if delta.as_ticks() > 0 {
++                        embassy_time::MockDriver::get().advance(delta);
++                    }
++                    if let Some(key) = keyboard.next_buffered_key() {
++                        if Instant::now() >= key.timeout_time {
++                            keyboard.fire_buffered_key_timeout(key).await;
++                        }
++                    }
++                    if let Some(dl) = keyboard.mac_hg.next_deadline(Instant::now()) {
++                        if Instant::now() >= dl {
++                            keyboard.mac_hangul_step().await;
++                        }
++                    }
++                }
++            }
++
++            let drainer = async {
++                loop {
++                    if let Report::KeyboardReport(kr) = crate::channel::USB_REPORT_CHANNEL.receive().await {
++                        *last_report.borrow_mut() = Some(kr);
++                    }
++                }
++            };
++
++            let seq = async {
++                // 150 randomized down/up transitions across Hangul, F, J with 20..=60ms intervals
++                for _ in 0..150 {
++                    let idx = (next_rand() % 3) as usize;
++                    let dt = 20 + (next_rand() % 41); // 20..=60 ms
++                    advance_and_step(&mut keyboard, dt).await;
++                    drain_modifier_events(&mut mod_sub, &mut last_mod).await;
++
++                    pressed[idx] = !pressed[idx];
++                    keyboard
++                        .process_inner(KeyboardEvent::key(0, idx as u8, pressed[idx]))
++                        .await;
++                    drain_modifier_events(&mut mod_sub, &mut last_mod).await;
++                }
++
++                // Release any keys still held
++                for idx in 0..3 {
++                    if pressed[idx] {
++                        advance_and_step(&mut keyboard, 30).await;
++                        pressed[idx] = false;
++                        keyboard.process_inner(KeyboardEvent::key(0, idx as u8, false)).await;
++                        drain_modifier_events(&mut mod_sub, &mut last_mod).await;
++                    }
++                }
++
++                // Settle all pending timers / mac_hangul_step / replays (2000ms)
++                for _ in 0..200 {
++                    advance_and_step(&mut keyboard, 10).await;
++                    drain_modifier_events(&mut mod_sub, &mut last_mod).await;
++                }
++            };
++
++            embassy_futures::select::select(seq, drainer).await;
++            let mut final_report = *last_report.borrow();
++            drain_usb_reports(&mut final_report);
++
++            assert_eq!(
++                keyboard.held_modifiers(),
++                ModifierCombination::new(),
++                "held_modifiers must be 0 after rapid Hangul+F/J sequence"
++            );
++            assert_eq!(
++                keyboard.build_keyboard_report(false).modifier,
++                0,
++                "current keyboard report modifier must be 0 after rapid Hangul+F/J sequence"
++            );
++            assert_eq!(
++                final_report.map(|r| r.modifier).unwrap_or(0),
++                0,
++                "last sent USB report modifier must be 0 after rapid Hangul+F/J sequence"
++            );
++            assert_eq!(
++                last_mod,
++                ModifierCombination::new(),
++                "last ModifierEvent must be 0 after rapid Hangul+F/J sequence"
++            );
++        };
++
++        block_on(main);
++    }
+ }
 diff --git a/rmk/src/keyboard/mouse.rs b/rmk/src/keyboard/mouse.rs
 index 2334c5df..e241708c 100644
 --- a/rmk/src/keyboard/mouse.rs
